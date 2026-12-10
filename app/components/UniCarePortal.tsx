@@ -1,88 +1,67 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-
-const UNICARE_SCRIPTS = [
-  "/js/api.js",
-  "/js/illustrations.js",
-  "/js/charts.js",
-  "/js/auth_views.js",
-  "/js/student_views.js",
-  "/js/staff_views.js",
-  "/js/admin_views.js",
-  "/js/app.js",
-];
-
-declare global {
-  interface Window {
-    UniApp?: {
-      boot: () => Promise<void>;
-    };
-  }
-}
-
-function loadScriptWithTimeout(src: string, timeoutMs = 8000): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector<HTMLScriptElement>(`script[data-unicare-src="${src}"]`);
-    if (existing && existing.dataset.unicareLoaded === "1") {
-      resolve();
-      return;
-    }
-    if (existing) {
-      existing.remove();
-    }
-
-    const script = document.createElement("script");
-    script.src = src;
-    script.async = false;
-    script.dataset.unicareSrc = src;
-
-    const timer = window.setTimeout(() => {
-      script.remove();
-      reject(new Error(`Timed out loading ${src}. Please check your network connection.`));
-    }, timeoutMs);
-
-    script.onload = () => {
-      window.clearTimeout(timer);
-      script.dataset.unicareLoaded = "1";
-      resolve();
-    };
-    script.onerror = () => {
-      window.clearTimeout(timer);
-      script.remove();
-      reject(new Error(`Failed to load required portal script (${src}).`));
-    };
-    document.body.appendChild(script);
-  });
-}
+import { loadUniCareModules } from "@/lib/client/initUniCare";
 
 export default function UniCarePortal() {
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
   const [errorMsg, setErrorMsg] = useState("");
   const [attempt, setAttempt] = useState(0);
 
-  const initializePortal = useCallback(async () => {
+  const startPortal = useCallback(async (isCancelled: () => boolean) => {
     setPhase("loading");
     setErrorMsg("");
-    try {
-      for (const src of UNICARE_SCRIPTS) {
-        await loadScriptWithTimeout(src, 8000);
-      }
-      if (window.UniApp && typeof window.UniApp.boot === "function") {
-        await window.UniApp.boot();
+
+    // Hard failsafe: never allow the full-screen loader to hang indefinitely
+    const failsafe = window.setTimeout(() => {
+      if (isCancelled()) return;
+      const appEl = document.getElementById("app");
+      if (appEl && appEl.children.length > 0) {
+        setPhase("ready");
+      } else if (window.UniApp) {
+        window.UniApp.navigate("login", {
+          startupWarning: "Initial session check timed out. You can sign in directly or retry.",
+        });
         setPhase("ready");
       } else {
-        throw new Error("UniCare client controller did not initialize properly.");
+        setErrorMsg("UniCare took too long to initialize. Please click Retry.");
+        setPhase("error");
       }
+    }, 5500);
+
+    try {
+      await loadUniCareModules();
+      if (isCancelled()) {
+        window.clearTimeout(failsafe);
+        return;
+      }
+      if (!window.UniApp || typeof window.UniApp.boot !== "function") {
+        throw new Error("UniCare portal controller failed to initialize.");
+      }
+      await window.UniApp.boot({
+        onReady: () => {
+          window.clearTimeout(failsafe);
+          if (!isCancelled()) setPhase("ready");
+        },
+      });
+      window.clearTimeout(failsafe);
+      if (!isCancelled()) setPhase("ready");
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to initialize UniCare Portal.");
-      setPhase("error");
+      window.clearTimeout(failsafe);
+      if (!isCancelled()) {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to initialize UniCare Portal.");
+        setPhase("error");
+      }
     }
   }, []);
 
   useEffect(() => {
-    void initializePortal();
-  }, [initializePortal, attempt]);
+    let cancelled = false;
+    void startPortal(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [startPortal, attempt]);
 
   return (
     <>
