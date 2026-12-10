@@ -1,5 +1,16 @@
 "use client";
 
+// Strictly ordered static imports — all bundled into one chunk with zero network waterfalls
+import "./managedBoot.js";
+import "./api.js";
+import "./illustrations.js";
+import "./charts.js";
+import "./auth_views.js";
+import "./student_views.js";
+import "./staff_views.js";
+import "./admin_views.js";
+import "./app.js";
+
 declare global {
   interface Window {
     __UNICARE_MANAGED_BOOT__?: boolean;
@@ -10,22 +21,6 @@ declare global {
   }
 }
 
-let initialized = false;
-
-export async function loadUniCareModules(): Promise<void> {
-  if (typeof window === "undefined") return;
-  if (initialized && window.UniApp) return;
-  window.__UNICARE_MANAGED_BOOT__ = true;
-
-  // Bundled by Next.js/Webpack into hashed chunks — zero external script waterfalls or stale cache skew
-  await import("./api.js");
-  await import("./illustrations.js");
-  await import("./charts.js");
-  await import("./auth_views.js");
-  await import("./student_views.js");
-  await import("./staff_views.js");
-  await import("./admin_views.js");
-  await import("./app.js");
-
-  initialized = true;
+export function ensureUniCareLoaded(): boolean {
+  return typeof window !== "undefined" && Boolean(window.UniApp);
 }
