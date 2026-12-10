@@ -1,0 +1,3 @@
+# UniCare runs on Python 3.9+ standard library with zero required third-party dependencies.
+# Optional: set GEMINI_API_KEY or OPENAI_API_KEY in environment to enable live external LLM synthesis
+# on top of the built-in Verified Knowledge-Base Grounded AI Engine.
