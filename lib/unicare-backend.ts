@@ -268,8 +268,8 @@ function daysAgo(days: number): string {
 
 function getSecretKey(): string {
   if (process.env.UNICARE_SECRET_KEY) return process.env.UNICARE_SECRET_KEY;
-  // Deterministic fallback derived from project + deployment env so cookies stay valid across serverless lambdas
-  const seed = process.env.VERCEL_PROJECT_ID || process.env.VERCEL_URL || "unicare-local-portal-key-v2";
+  // Stable fallback secret across Vercel serverless lambdas & domain aliases
+  const seed = process.env.VERCEL_PROJECT_ID || "unicare-portal-signing-key-v2";
   return crypto.createHash("sha256").update(`unicare-hmac:${seed}`).digest("hex");
 }
 

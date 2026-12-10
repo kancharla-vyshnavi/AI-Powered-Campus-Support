@@ -78,9 +78,11 @@
     mobileMenuOpen: false,
   };
 
-  const appRoot = document.getElementById("app");
-  const toastRoot = document.getElementById("toast-root");
-  const modalRoot = document.getElementById("modal-root");
+  const getAppRoot = () => document.getElementById("app");
+  const getToastRoot = () => document.getElementById("toast-root");
+  const getModalRoot = () => document.getElementById("modal-root");
+  let hashListenerBound = false;
+  let bootPromise = null;
 
   function clearPoll() {
     if (state.pollHandle) {
@@ -97,14 +99,18 @@
   }
 
   function toast(message, type = "info") {
+    const root = getToastRoot();
+    if (!root) return;
     const el = document.createElement("div");
     el.className = `toast ${type}`;
     el.textContent = message;
-    toastRoot.appendChild(el);
+    root.appendChild(el);
     setTimeout(() => el.remove(), 3600);
   }
 
   function openModal(title, bodyHtml, onBind) {
+    const modalRoot = getModalRoot();
+    if (!modalRoot) return;
     modalRoot.innerHTML = `
       <div class="modal-backdrop" id="uni-modal-bg">
         <div class="modal-box" role="dialog" aria-modal="true">
@@ -123,7 +129,8 @@
   }
 
   function closeModal() {
-    modalRoot.innerHTML = "";
+    const modalRoot = getModalRoot();
+    if (modalRoot) modalRoot.innerHTML = "";
   }
 
   function defaultRouteFor(role) {
@@ -143,24 +150,26 @@
     if (dot) dot.style.display = state.unreadCount > 0 ? "block" : "none";
   }
 
-  async function refreshMe() {
+  async function refreshMe(timeoutMs = 8000) {
     try {
-      const res = await window.UniAPI.get("/api/auth/me");
-      if (res.authenticated && res.user) {
+      const res = await window.UniAPI.get("/api/auth/me", { timeoutMs });
+      if (res && res.authenticated && res.user) {
         state.user = res.user;
         updateUnreadCount(res.unread_notifications);
-        return true;
+        return { authenticated: true, error: null };
       }
       state.user = null;
-      return false;
-    } catch (_) {
-      return false;
+      return { authenticated: false, error: null };
+    } catch (err) {
+      state.user = null;
+      return { authenticated: false, error: err && err.message ? err.message : "Could not verify session." };
     }
   }
 
   function renderShell() {
+    const appRoot = getAppRoot();
     const u = state.user;
-    if (!u) return;
+    if (!u || !appRoot) return;
     const navItems = NAV_BY_ROLE[u.role] || [];
     const roleSub =
       u.role === "staff"
@@ -262,9 +271,13 @@
 
   async function renderCurrentView() {
     clearPoll();
+    const appRoot = getAppRoot();
+    if (!appRoot) return;
 
     if (state.route === "login") {
-      window.AuthViews.renderLogin(appRoot, appAPI);
+      window.AuthViews.renderLogin(appRoot, appAPI, {
+        startupWarning: state.params && state.params.startupWarning ? state.params.startupWarning : "",
+      });
       return;
     }
     if (state.route === "auth-error") {
@@ -350,7 +363,9 @@
     } else {
       window.location.hash = "";
     }
-    window.scrollTo({ top: 0, behavior: "instant" });
+    try {
+      window.scrollTo(0, 0);
+    } catch (_) {}
     renderCurrentView();
   }
 
@@ -380,6 +395,7 @@
 
   const appAPI = {
     state,
+    boot,
     navigate,
     navigateDefault,
     onAuthenticated,
@@ -395,32 +411,62 @@
 
   window.UniApp = appAPI;
 
-  async function boot() {
-    const ok = await refreshMe();
-    if (!ok) {
-      state.route = "login";
-      renderCurrentView();
-      return;
-    }
-    renderShell();
+  function resolveInitialRoute() {
     const hashRoute = (window.location.hash || "").replace(/^#\/?/, "").split("?")[0];
-    if (hashRoute && ROUTE_PERMISSIONS[hashRoute]) {
-      state.route = hashRoute;
-    } else {
-      state.route = defaultRouteFor(state.user.role);
-    }
-    renderCurrentView();
+    if (hashRoute && ROUTE_PERMISSIONS[hashRoute]) return hashRoute;
+    const pathRoute = (window.location.pathname || "").replace(/^\/+|\/+$/g, "").split("/")[0];
+    if (pathRoute && ROUTE_PERMISSIONS[pathRoute]) return pathRoute;
+    return defaultRouteFor(state.user.role);
   }
 
-  window.addEventListener("hashchange", () => {
-    if (!state.user) return;
-    const h = (window.location.hash || "").replace(/^#\/?/, "").split("?")[0];
-    if (h && h !== state.route && (ROUTE_PERMISSIONS[h] || h === "unauthorized")) {
-      state.route = h;
-      state.params = {};
-      renderCurrentView();
-    }
-  });
+  async function boot() {
+    if (bootPromise) return bootPromise;
+    bootPromise = (async () => {
+      const appRoot = getAppRoot();
+      try {
+        if (!appRoot) return;
+        const result = await refreshMe(5000);
+        if (!result.authenticated) {
+          state.route = "login";
+          state.params = result.error ? { startupWarning: `Session check skipped: ${result.error}` } : {};
+          await renderCurrentView();
+          return;
+        }
+        renderShell();
+        state.route = resolveInitialRoute();
+        await renderCurrentView();
+      } catch (err) {
+        if (appRoot) {
+          appRoot.innerHTML = `
+            <div class="status-page">
+              <div class="status-card">
+                <h2 style="margin:0 0 8px;">Unable to Load UniCare</h2>
+                <p class="text-secondary" style="margin:0 0 20px;">${esc((err && err.message) || "An unexpected startup error occurred.")}</p>
+                <button type="button" id="uni-boot-retry" class="btn btn-primary">Retry</button>
+              </div>
+            </div>`;
+          const retryBtn = appRoot.querySelector("#uni-boot-retry");
+          if (retryBtn) retryBtn.addEventListener("click", () => { bootPromise = null; boot(); });
+        }
+      } finally {
+        bootPromise = null;
+      }
+    })();
+    return bootPromise;
+  }
+
+  if (!hashListenerBound) {
+    hashListenerBound = true;
+    window.addEventListener("hashchange", () => {
+      if (!state.user) return;
+      const h = (window.location.hash || "").replace(/^#\/?/, "").split("?")[0];
+      if (h && h !== state.route && (ROUTE_PERMISSIONS[h] || h === "unauthorized")) {
+        state.route = h;
+        state.params = {};
+        renderCurrentView();
+      }
+    });
+  }
 
   boot();
 })();

@@ -29,12 +29,18 @@ window.AuthViews = (() => {
     },
   };
 
-  function renderLogin(container, app) {
+  function renderLogin(container, app, opts = {}) {
     let selectedDemo = "student";
     let showPw = false;
+    const startupWarning = opts.startupWarning || "";
 
     function draw(errorMsg = "") {
       const demo = DEMO_ACCOUNTS[selectedDemo];
+      const bannerHtml = errorMsg
+        ? `<div class="alert-banner error">${window.UniArt.icon("alert")}<span>${esc(errorMsg)}</span></div>`
+        : startupWarning
+        ? `<div class="alert-banner info" style="justify-content:space-between;align-items:center;"><span>${esc(startupWarning)}</span><button type="button" id="retry-session-btn" class="btn btn-outline btn-sm">Retry</button></div>`
+        : "";
       container.innerHTML = `
         <div class="login-page">
           <div class="login-shell">
@@ -80,7 +86,7 @@ window.AuthViews = (() => {
               <p class="login-card-sub">Access your UniCare account — sign in with your university email</p>
 
               <div id="login-error-slot">
-                ${errorMsg ? `<div class="alert-banner error">${window.UniArt.icon("alert")}<span>${esc(errorMsg)}</span></div>` : ""}
+                ${bannerHtml}
               </div>
 
               <form id="login-form" novalidate>
@@ -179,6 +185,15 @@ window.AuthViews = (() => {
           draw();
         });
       });
+
+      const retrySessionBtn = container.querySelector("#retry-session-btn");
+      if (retrySessionBtn) {
+        retrySessionBtn.addEventListener("click", () => {
+          retrySessionBtn.disabled = true;
+          retrySessionBtn.textContent = "Checking...";
+          app.boot();
+        });
+      }
 
       container.querySelector("#demo-login-btn").addEventListener("click", () => {
         emailEl.value = demo.email;

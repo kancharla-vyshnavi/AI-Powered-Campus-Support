@@ -1,10 +1,15 @@
 /* UniCare API Client & Utilities */
 window.UniAPI = (() => {
-  async function request(method, path, body = null) {
+  async function request(method, path, body = null, reqOpts = {}) {
+    const timeoutMs = Number(reqOpts.timeoutMs || 15000);
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
     const opts = {
       method,
       credentials: "same-origin",
       headers: {},
+      ...(controller ? { signal: controller.signal } : {}),
     };
     if (body !== null) {
       opts.headers["Content-Type"] = "application/json";
@@ -14,10 +19,18 @@ window.UniAPI = (() => {
     try {
       res = await fetch(path, opts);
     } catch (err) {
-      const netErr = new Error("Unable to reach the UniCare server. Please ensure the portal is running.");
+      if (timer) clearTimeout(timer);
+      const isAbort = err && err.name === "AbortError";
+      const netErr = new Error(
+        isAbort
+          ? "The UniCare server took too long to respond. Please retry."
+          : "Unable to reach the UniCare server. Please check your connection and try again."
+      );
       netErr.status = 0;
-      netErr.code = "NETWORK_ERROR";
+      netErr.code = isAbort ? "TIMEOUT_ERROR" : "NETWORK_ERROR";
       throw netErr;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
 
     const contentType = res.headers.get("Content-Type") || "";
@@ -130,10 +143,10 @@ window.UniAPI = (() => {
   }
 
   return {
-    get: (p) => request("GET", p),
-    post: (p, b) => request("POST", p, b),
-    put: (p, b) => request("PUT", p, b),
-    del: (p) => request("DELETE", p),
+    get: (p, o) => request("GET", p, null, o),
+    post: (p, b, o) => request("POST", p, b, o),
+    put: (p, b, o) => request("PUT", p, b, o),
+    del: (p, o) => request("DELETE", p, null, o),
     escapeHtml,
     formatDate,
     formatDateTime,
