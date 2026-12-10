@@ -1,12 +1,31 @@
+# Secrets & environment
 .env
 .env.*
 !.env.example
+.unicare_secret
+
+# Next.js / Node
+node_modules/
+.next/
+out/
+.vercel
+
+# Runtime data & uploads
+unicare.db
+unicare.db-shm
+unicare.db-wal
+.unicare-data.json
+uploads/
+
+# Python
 __pycache__/
 *.py[cod]
 .venv/
 venv/
 env/
-.DS_Store
 .pytest_cache/
 .mypy_cache/
 .streamlit/secrets.toml
+
+# OS
+.DS_Store
