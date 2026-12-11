@@ -1680,6 +1680,18 @@ export async function handleApiRequest(
     if (method === "GET" && apiPath === "/api/student/dashboard") {
       const u = requireRole(["student"]);
       const mine = store.tickets.filter((t) => t.student_id === u.id);
+      const resolvedMine = mine.filter((t) => (t.status === "Resolved" || t.status === "Closed") && t.resolved_at);
+      const avgDays = resolvedMine.length
+        ? Number(
+            (
+              resolvedMine.reduce((sum, t) => {
+                const start = Date.parse(t.created_at.replace(" ", "T") + "Z");
+                const end = Date.parse((t.resolved_at || t.updated_at).replace(" ", "T") + "Z");
+                return sum + Math.max(0.1, (end - start) / 86400000);
+              }, 0) / resolvedMine.length
+            ).toFixed(1)
+          )
+        : 0;
       return {
         status: 200,
         json: {
@@ -1688,6 +1700,7 @@ export async function handleApiRequest(
             open: mine.filter((t) => ["Open", "Assigned", "Acknowledged"].includes(t.status)).length,
             in_progress: mine.filter((t) => ["In Progress", "Additional Info Requested"].includes(t.status)).length,
             resolved: mine.filter((t) => ["Resolved", "Closed"].includes(t.status)).length,
+            avg_resolution_days: avgDays,
           },
           recent_tickets: mine.sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 6).map((t) => enrichTicketRow(store, t)),
           popular_faqs: store.kb_articles.filter((a) => a.is_published === 1 && a.is_faq === 1).sort((a, b) => b.views_count - a.views_count).slice(0, 6).map((a) => enrichArticle(store, a)),

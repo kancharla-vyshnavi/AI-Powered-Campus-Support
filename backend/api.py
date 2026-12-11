@@ -568,12 +568,22 @@ def dispatch_api(
                     """,
                     (u["id"],),
                 ).fetchall())
+                avg_row = conn.execute(
+                    """
+                    SELECT AVG(MAX(0.1, julianday(resolved_at) - julianday(created_at))) AS avg_days
+                    FROM tickets
+                    WHERE student_id = ? AND status IN ('Resolved', 'Closed') AND resolved_at IS NOT NULL
+                    """,
+                    (u["id"],),
+                ).fetchone()
+                avg_days = round(float(avg_row["avg_days"]), 1) if avg_row and avg_row["avg_days"] is not None else 0.0
                 return _json_resp(200, {
                     "kpis": {
                         "total": counts["total"] or 0,
                         "open": counts["open_count"] or 0,
                         "in_progress": counts["in_progress"] or 0,
                         "resolved": counts["resolved"] or 0,
+                        "avg_resolution_days": avg_days,
                     },
                     "recent_tickets": recent_tickets,
                     "popular_faqs": popular_faqs,
