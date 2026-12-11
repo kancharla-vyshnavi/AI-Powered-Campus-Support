@@ -1063,6 +1063,7 @@ async function callGeminiAPI(
     "You are UniCare AI, the official AI Support Assistant for a university student support portal. " +
     "Answer ONLY using the verified university knowledge base excerpts provided below. " +
     "Do NOT invent university policies, fees, dates, or procedures. " +
+    "If the student asks in Telugu, reply clearly in Telugu (or bilingual Telugu/English for official portal terms). " +
     "Be clear, concise, and structured with numbered steps when helpful.\n\n" +
     `VERIFIED UNIVERSITY KNOWLEDGE BASE:\n${contextBlock}\n\n` +
     `RECENT CONVERSATION:\n${histText}\n\n` +
@@ -1144,6 +1145,164 @@ async function callGeminiAPI(
         errorMessage: isAbort
           ? "Gemini API request timed out. Showing Verified Knowledge-Base guidance."
           : "Could not reach Gemini API. Showing Verified Knowledge-Base guidance.",
+      };
+    }
+  }
+  return lastResult;
+}
+
+const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024; // 4 MB
+const ALLOWED_SCREENSHOT_MIMES = new Set(["image/png", "image/jpeg"]);
+
+function validateScreenshotPayload(obj: Record<string, unknown>): {
+  filename: string;
+  mimeType: "image/png" | "image/jpeg";
+  cleanBase64: string;
+  sizeBytes: number;
+} {
+  const filename = path.basename(String(obj.filename || "screenshot.png")).replace(/[^A-Za-z0-9._\- ]+/g, "_").slice(0, 100) || "screenshot.png";
+  const ext = path.extname(filename).toLowerCase();
+  if (![".png", ".jpg", ".jpeg"].includes(ext)) {
+    throw new APIError(400, "Unsupported file format. Please upload a PNG, JPG, or JPEG screenshot.", "UNSUPPORTED_FILE");
+  }
+
+  let rawData = String(obj.content_base64 || "").trim();
+  let declaredMime = String(obj.mime_type || "").toLowerCase();
+  if (!rawData) {
+    throw new APIError(400, "Screenshot file is empty or unreadable.", "UNREADABLE_IMAGE");
+  }
+  if (rawData.startsWith("data:") && rawData.includes(",")) {
+    const header = rawData.slice(5, rawData.indexOf(";")).toLowerCase();
+    if (header) declaredMime = header;
+    rawData = rawData.slice(rawData.indexOf(",") + 1);
+  }
+
+  const normalizedMime = declaredMime === "image/jpg" ? "image/jpeg" : declaredMime || (ext === ".png" ? "image/png" : "image/jpeg");
+  if (!ALLOWED_SCREENSHOT_MIMES.has(normalizedMime)) {
+    throw new APIError(400, "Unsupported image MIME type. Only PNG, JPG, and JPEG screenshots are accepted.", "UNSUPPORTED_FILE");
+  }
+
+  const buf = Buffer.from(rawData, "base64");
+  if (buf.length < 32) {
+    throw new APIError(400, "The uploaded image appears corrupted or unreadable.", "UNREADABLE_IMAGE");
+  }
+  if (buf.length > MAX_SCREENSHOT_BYTES) {
+    throw new APIError(400, "Screenshot exceeds the 4 MB size limit. Please upload a smaller image.", "IMAGE_TOO_LARGE");
+  }
+
+  // Verify real image magic bytes (PNG: 89 50 4E 47 0D 0A 1A 0A, JPEG: FF D8 FF)
+  const isPng = buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+  const isJpeg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  if (!isPng && !isJpeg) {
+    throw new APIError(400, "Unreadable or invalid image file. Please upload a genuine PNG or JPEG screenshot.", "UNREADABLE_IMAGE");
+  }
+
+  return {
+    filename,
+    mimeType: isPng ? "image/png" : "image/jpeg",
+    cleanBase64: buf.toString("base64"),
+    sizeBytes: buf.length,
+  };
+}
+
+async function callGeminiVisionAPI(
+  store: UniCareStore,
+  mimeType: "image/png" | "image/jpeg",
+  cleanBase64: string,
+  studentNote: string
+): Promise<GeminiCallResult> {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    return {
+      text: null,
+      errorCode: "MISSING_KEY",
+      errorMessage: "GEMINI_API_KEY is not configured on the server, so live Gemini Vision cannot inspect the screenshot pixels yet.",
+    };
+  }
+
+  const deptList = store.departments.map((d) => `${d.name} (${d.code})`).join(", ");
+  const configuredModel = (process.env.GEMINI_MODEL || "gemini-2.0-flash").trim();
+  const modelsToTry = configuredModel === "gemini-2.5-flash"
+    ? ["gemini-2.5-flash", "gemini-2.0-flash"]
+    : [configuredModel, "gemini-2.5-flash"];
+
+  const visionPrompt =
+    "You are UniCare AI, a university campus technical and student support assistant analyzing a student-uploaded screenshot.\n" +
+    "STRICT HONESTY RULES:\n" +
+    "- ONLY describe errors, text, status badges, URLs, or UI elements that are clearly visible in the screenshot.\n" +
+    "- NEVER claim to have verified account records, payment settlements, or details that are NOT visibly shown in the screenshot.\n" +
+    "- If the image is blurry, cropped, or does not clearly show an error, state that honestly and ask the student for clarification.\n\n" +
+    `Available university departments: ${deptList}.\n` +
+    (studentNote ? `Student's accompanying note: "${studentNote}"\n\n` : "\n") +
+    "Respond clearly in this structure:\n" +
+    "**Visible Issue Detected:** Briefly state what error/message is visible in the screenshot.\n" +
+    "**Simple Explanation:** Explain what this likely means in plain student-friendly language.\n" +
+    "**Step-by-Step Troubleshooting:**\n1. ...\n2. ...\n3. ...\n" +
+    "**Recommended Department:** Name the most relevant university department from the list above if escalation is needed.";
+
+  let lastResult: GeminiCallResult = {
+    text: null,
+    errorCode: "SERVICE_UNAVAILABLE",
+    errorMessage: "Gemini Vision API is temporarily unavailable.",
+  };
+
+  for (const model of modelsToTry) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 16000);
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: visionPrompt },
+                { inlineData: { mimeType, data: cleanBase64 } },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0.2, maxOutputTokens: 650 },
+        }),
+      });
+      clearTimeout(timer);
+
+      if (resp.ok) {
+        const json = await resp.json();
+        const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (text) return { text: String(text).trim(), errorCode: "NONE", errorMessage: "", modelUsed: model };
+        lastResult = { text: null, errorCode: "SERVICE_UNAVAILABLE", errorMessage: "Gemini Vision returned an empty analysis." };
+        continue;
+      }
+
+      const errPayload = await resp.json().catch(() => ({}));
+      const rawErr = String(errPayload?.error?.message || "").toLowerCase();
+      const rawStatus = String(errPayload?.error?.status || "").toUpperCase();
+      if (resp.status === 401 || resp.status === 403 || (resp.status === 400 && (rawErr.includes("api key") || rawErr.includes("expired") || rawStatus === "INVALID_ARGUMENT"))) {
+        return {
+          text: null,
+          errorCode: "INVALID_OR_EXPIRED_KEY",
+          errorMessage: "Your Gemini API key appears invalid or expired. Please update GEMINI_API_KEY in .env.local or Vercel Environment Variables to enable screenshot analysis.",
+        };
+      }
+      if (resp.status === 429 || rawStatus === "RESOURCE_EXHAUSTED") {
+        return {
+          text: null,
+          errorCode: "QUOTA_EXCEEDED",
+          errorMessage: "Gemini Vision API quota or rate limit was exceeded. Please retry shortly or submit a support request with your screenshot attached.",
+        };
+      }
+      if (resp.status === 404) continue;
+      lastResult = { text: null, errorCode: "SERVICE_UNAVAILABLE", errorMessage: `Gemini Vision returned HTTP ${resp.status}.` };
+    } catch (err) {
+      clearTimeout(timer);
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      lastResult = {
+        text: null,
+        errorCode: "SERVICE_UNAVAILABLE",
+        errorMessage: isAbort ? "Gemini Vision request timed out." : "Could not connect to Gemini Vision API.",
       };
     }
   }
@@ -1850,6 +2009,91 @@ export async function handleApiRequest(
     if (method === "GET" && apiPath === "/api/ai/status") {
       requireAuth();
       return { status: 200, json: { provider: getAIProviderStatus() } };
+    }
+
+    // SCREENSHOT-BASED PROBLEM DETECTION (TRANSIENT VISION ANALYSIS — NEVER STORED ON DISK)
+    if (method === "POST" && apiPath === "/api/ai/analyze-screenshot") {
+      const u = requireAuth();
+      if (!body.screenshot || typeof body.screenshot !== "object") {
+        throw new APIError(400, "Please upload a PNG, JPG, or JPEG screenshot to analyze.", "MISSING_SCREENSHOT");
+      }
+      const validated = validateScreenshotPayload(body.screenshot as Record<string, unknown>);
+      const studentNote = String(body.message || "").trim();
+      const now = utcNowIso();
+
+      let conv = body.conversation_id ? store.ai_conversations.find((c) => c.id === Number(body.conversation_id) && c.user_id === u.id) : undefined;
+      const convTitle = studentNote ? `Screenshot: ${studentNote.slice(0, 50)}` : `Screenshot: ${validated.filename.slice(0, 50)}`;
+      if (!conv) {
+        conv = { id: allocId(store, "ai_conversations"), user_id: u.id, title: convTitle, created_at: now, updated_at: now };
+        store.ai_conversations.push(conv);
+      } else {
+        if (conv.title === "New Support Conversation") conv.title = convTitle;
+        conv.updated_at = now;
+      }
+
+      // Privacy protection: store ONLY metadata text, never raw screenshot base64
+      const userDisplay = studentNote
+        ? `📷 [Screenshot: ${validated.filename}] ${studentNote}`
+        : `📷 [Screenshot uploaded: ${validated.filename}] Please analyze this screenshot and help me resolve the issue.`;
+      const userMsg: AIMessage = {
+        id: allocId(store, "ai_messages"), conversation_id: conv.id, sender: "user", content: userDisplay,
+        sources: [], suggested_department_id: null, suggested_category: "", can_escalate: 0, feedback: null, created_at: now,
+      };
+      store.ai_messages.push(userMsg);
+
+      const visionRes = await callGeminiVisionAPI(store, validated.mimeType, validated.cleanBase64, studentNote);
+      const analysisContext = visionRes.text ? `${studentNote} ${visionRes.text}` : `${studentNote} ${validated.filename}`;
+      const routing = routeIssue(store, studentNote || validated.filename, analysisContext);
+      const kbMatches = searchKnowledgeBase(store, analysisContext, "", null, 2).filter((a) => Number(a.relevance_score ?? 0) >= 6);
+      const sources = kbMatches.map((a) => ({ id: a.id, slug: a.slug, title: a.title, source_ref: a.source_ref, department_name: a.department_name }));
+
+      let finalContent = "";
+      let providerMode = "gemini_vision_grounded";
+      if (visionRes.text) {
+        finalContent = `${visionRes.text}\n\n*Privacy note: Your screenshot (${validated.filename}) was analyzed transiently and was not stored permanently.*`;
+      } else {
+        providerMode = "vision_unavailable";
+        const kbHint = kbMatches.length
+          ? `\n\nBased on your note, here is related verified university guidance (**${kbMatches[0].title}**):\n${kbMatches[0].content.trim()}`
+          : "";
+        finalContent =
+          `**Screenshot Analysis Unavailable (${visionRes.errorCode}):** ${visionRes.errorMessage}\n\n` +
+          `Because live Gemini Vision could not inspect the image pixels right now, I cannot confirm what is visible inside **${validated.filename}**.\n\n` +
+          `1. Describe the exact error message or code shown on your screen in the chat box below so I can match verified university troubleshooting steps.\n` +
+          `2. Or click **Create Support Request** below — you can attach the screenshot directly for **${routing.department_name}** staff to review.${kbHint}`;
+      }
+
+      const aiMsg: AIMessage = {
+        id: allocId(store, "ai_messages"),
+        conversation_id: conv.id,
+        sender: "assistant",
+        content: finalContent,
+        sources,
+        suggested_department_id: routing.department_id,
+        suggested_category: routing.category || "IT & Technical Support",
+        can_escalate: 1,
+        feedback: null,
+        created_at: utcNowIso(),
+      };
+      store.ai_messages.push(aiMsg);
+      logAudit(store, u.id, u.full_name, u.role, "AI_SCREENSHOT_ANALYZED", "ai_conversation", conv.id, { filename: validated.filename, size_bytes: validated.sizeBytes, mode: providerMode }, ip);
+      saveStore(store);
+
+      return {
+        status: 200,
+        json: {
+          conversation_id: conv.id,
+          user_message: userMsg,
+          assistant_message: {
+            ...aiMsg,
+            suggested_department_name: routing.department_name,
+            can_escalate: true,
+            provider_mode: providerMode,
+            ai_notice: visionRes.errorCode !== "NONE" ? visionRes.errorMessage : "",
+            ai_error_code: visionRes.errorCode,
+          },
+        },
+      };
     }
 
     // AI SUPPORT ASSISTANT

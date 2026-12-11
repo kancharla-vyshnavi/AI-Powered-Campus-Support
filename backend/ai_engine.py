@@ -387,6 +387,93 @@ def generate_ai_reply(
     }
 
 
+def analyze_screenshot_with_gemini(
+    conn: sqlite3.Connection,
+    filename: str,
+    mime_type: str,
+    clean_base64: str,
+    student_note: str = "",
+) -> Dict[str, Any]:
+    """Analyze a screenshot transiently via Gemini Vision without persisting raw image bytes."""
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    depts = [dict(r) for r in conn.execute("SELECT name, code FROM departments WHERE is_active = 1").fetchall()]
+    dept_list = ", ".join(f"{d['name']} ({d['code']})" for d in depts)
+
+    vision_text = None
+    error_code = "NONE"
+    error_msg = ""
+
+    if not gemini_key:
+        error_code = "MISSING_KEY"
+        error_msg = "GEMINI_API_KEY is not configured on the server, so live Gemini Vision cannot inspect the screenshot pixels yet."
+    else:
+        primary_model = (os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip()
+        models = ["gemini-2.5-flash", "gemini-2.0-flash"] if primary_model == "gemini-2.5-flash" else [primary_model, "gemini-2.5-flash"]
+        prompt = (
+            "You are UniCare AI analyzing a student screenshot. ONLY report errors, text, or UI visible in the screenshot. "
+            "Never invent details not visible. Provide: Visible Issue Detected, Simple Explanation, Step-by-Step Troubleshooting, "
+            f"and Recommended Department from: {dept_list}."
+        )
+        if student_note:
+            prompt += f"\nStudent note: {student_note}"
+        payload = json.dumps({
+            "contents": [{"parts": [{"text": prompt}, {"inlineData": {"mimeType": mime_type, "data": clean_base64}}]}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 650},
+        }).encode("utf-8")
+
+        for model in models:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=16) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    vision_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    break
+            except urllib.error.HTTPError as he:
+                if he.code in (400, 401, 403):
+                    error_code = "INVALID_OR_EXPIRED_KEY"
+                    error_msg = "Your Gemini API key appears invalid or expired. Please update GEMINI_API_KEY."
+                    break
+                if he.code == 429:
+                    error_code = "QUOTA_EXCEEDED"
+                    error_msg = "Gemini Vision quota exceeded. Please retry shortly."
+                    break
+                error_code = "SERVICE_UNAVAILABLE"
+                error_msg = f"Gemini Vision returned HTTP {he.code}."
+            except Exception:
+                error_code = "SERVICE_UNAVAILABLE"
+                error_msg = "Could not connect to Gemini Vision API."
+
+    analysis_ctx = f"{student_note} {vision_text or filename}"
+    routing = route_issue(conn, title=student_note or filename, description=analysis_ctx)
+    kb_matches = [a for a in search_knowledge_base(conn, analysis_ctx, limit=2) if a.get("relevance_score", 0) >= 6.0]
+    sources = [{"id": a["id"], "slug": a["slug"], "title": a["title"], "source_ref": a["source_ref"], "department_name": a["department_name"]} for a in kb_matches]
+
+    if vision_text:
+        content = f"{vision_text}\n\n*Privacy note: Your screenshot ({filename}) was analyzed transiently and was not stored permanently.*"
+        mode = "gemini_vision_grounded"
+    else:
+        mode = "vision_unavailable"
+        content = (
+            f"**Screenshot Analysis Unavailable ({error_code}):** {error_msg}\n\n"
+            f"Because live Gemini Vision could not inspect the image pixels right now, I cannot confirm what is visible inside **{filename}**.\n\n"
+            f"1. Type the error text shown on your screen so I can match verified university troubleshooting steps.\n"
+            f"2. Or click **Create Support Request** below to route this directly to **{routing['department_name']}**."
+        )
+
+    return {
+        "content": content,
+        "sources": sources,
+        "suggested_department_id": routing.get("department_id"),
+        "suggested_department_name": routing.get("department_name", ""),
+        "suggested_category": routing.get("category") or "IT & Technical Support",
+        "can_escalate": True,
+        "provider_mode": mode,
+        "ai_notice": error_msg,
+        "ai_error_code": error_code,
+    }
+
+
 GUIDED_FLOWS = [
     {
         "id": "fee_pending",

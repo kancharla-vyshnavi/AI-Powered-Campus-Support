@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs
 
 from .ai_engine import (
+    analyze_screenshot_with_gemini,
     diagnose_guided_issue,
     generate_ai_reply,
     get_ai_provider_status,
@@ -768,6 +769,65 @@ def dispatch_api(
                 conn.execute("DELETE FROM kb_articles WHERE id = ?", (aid,))
                 log_audit(conn, u["id"], u["full_name"], u["role"], "KB_DELETED", "kb_article", aid, {}, client_ip)
                 return _json_resp(200, {"ok": True})
+
+            if method == "GET" and path == "/api/ai/status":
+                _require_auth(user)
+                return _json_resp(200, {"provider": get_ai_provider_status()})
+
+            if method == "POST" and path == "/api/ai/analyze-screenshot":
+                u = _require_auth(user)
+                shot = data.get("screenshot")
+                if not isinstance(shot, dict):
+                    raise APIError(400, "Please upload a PNG, JPG, or JPEG screenshot.", "MISSING_SCREENSHOT")
+                orig_name = re.sub(r"[^A-Za-z0-9._\- ]+", "_", (shot.get("filename") or "screenshot.png").split("/")[-1])[:100]
+                ext = ("." + orig_name.rsplit(".", 1)[-1].lower()) if "." in orig_name else ""
+                if ext not in (".png", ".jpg", ".jpeg"):
+                    raise APIError(400, "Unsupported file format. Please upload PNG, JPG, or JPEG.", "UNSUPPORTED_FILE")
+                b64_raw = str(shot.get("content_base64") or "").strip()
+                if b64_raw.startswith("data:") and "," in b64_raw:
+                    b64_raw = b64_raw.split(",", 1)[1]
+                try:
+                    raw = base64.b64decode(b64_raw, validate=True)
+                except Exception:
+                    raise APIError(400, "Unreadable screenshot payload.", "UNREADABLE_IMAGE")
+                if len(raw) < 32:
+                    raise APIError(400, "Screenshot file is corrupted or unreadable.", "UNREADABLE_IMAGE")
+                if len(raw) > 4 * 1024 * 1024:
+                    raise APIError(400, "Screenshot exceeds the 4 MB size limit.", "IMAGE_TOO_LARGE")
+                is_png = raw[:8] == b"\x89PNG\r\n\x1a\n"
+                is_jpg = raw[:3] == b"\xff\xd8\xff"
+                if not is_png and not is_jpg:
+                    raise APIError(400, "Invalid image data. Upload a valid PNG or JPEG screenshot.", "UNREADABLE_IMAGE")
+                mime_type = "image/png" if is_png else "image/jpeg"
+                student_note = (data.get("message") or "").strip()
+                conv_id = data.get("conversation_id")
+                now = utc_now_iso()
+                if conv_id:
+                    own = conn.execute("SELECT id FROM ai_conversations WHERE id = ? AND user_id = ?", (int(conv_id), u["id"])).fetchone()
+                    conv_id = own["id"] if own else None
+                if not conv_id:
+                    cur = conn.execute("INSERT INTO ai_conversations (user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)", (u["id"], f"Screenshot: {orig_name[:48]}", now, now))
+                    conv_id = cur.lastrowid
+                user_text = f"📷 [Screenshot: {orig_name}] {student_note}".strip() if student_note else f"📷 [Screenshot uploaded: {orig_name}] Please analyze this screenshot."
+                u_cur = conn.execute("INSERT INTO ai_messages (conversation_id, sender, content, created_at) VALUES (?, 'user', ?, ?)", (conv_id, user_text, now))
+                reply = analyze_screenshot_with_gemini(conn, orig_name, mime_type, base64.b64encode(raw).decode("ascii"), student_note)
+                a_now = utc_now_iso()
+                a_cur = conn.execute(
+                    "INSERT INTO ai_messages (conversation_id, sender, content, sources_json, suggested_department_id, suggested_category, can_escalate, created_at) VALUES (?, 'assistant', ?, ?, ?, ?, 1, ?)",
+                    (conv_id, reply["content"], json.dumps(reply["sources"]), reply["suggested_department_id"], reply["suggested_category"], a_now),
+                )
+                return _json_resp(200, {
+                    "conversation_id": conv_id,
+                    "user_message": {"id": u_cur.lastrowid, "sender": "user", "content": user_text, "created_at": now},
+                    "assistant_message": {
+                        "id": a_cur.lastrowid, "sender": "assistant", "content": reply["content"],
+                        "sources": reply["sources"], "suggested_department_id": reply["suggested_department_id"],
+                        "suggested_department_name": reply["suggested_department_name"],
+                        "suggested_category": reply["suggested_category"], "can_escalate": True,
+                        "feedback": None, "created_at": a_now, "provider_mode": reply["provider_mode"],
+                        "ai_notice": reply["ai_notice"], "ai_error_code": reply["ai_error_code"],
+                    },
+                })
 
             # ==================== AI SUPPORT ASSISTANT ====================
             if method == "GET" and path == "/api/ai/conversations":

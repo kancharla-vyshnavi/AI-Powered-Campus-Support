@@ -304,6 +304,72 @@ class UniCareEndToEndTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn(b"Ticket ID,Title,Category,Department", csv_bytes)
 
+    def test_06_screenshot_analysis_validation_and_privacy(self):
+        student = SessionClient()
+        student.req("POST", "/api/auth/login", {"email": "student@unicare.edu", "password": "Demo@123"})
+
+        # AI status endpoint
+        st, status_res = student.req("GET", "/api/ai/status")
+        self.assertEqual(st, 200)
+        self.assertIn("provider", status_res)
+        self.assertIn("Gemini", status_res["provider"]["provider"])
+
+        # 1. Unsupported extension rejected
+        st, err_ext = student.req("POST", "/api/ai/analyze-screenshot", {
+            "screenshot": {
+                "filename": "error.gif",
+                "mime_type": "image/gif",
+                "content_base64": base64.b64encode(b"GIF89a" + b"\x00" * 40).decode("ascii"),
+            }
+        })
+        self.assertEqual(st, 400)
+        self.assertEqual(err_ext["code"], "UNSUPPORTED_FILE")
+
+        # 2. Spoofed/corrupt bytes claiming PNG rejected
+        st, err_corrupt = student.req("POST", "/api/ai/analyze-screenshot", {
+            "screenshot": {
+                "filename": "fake.png",
+                "mime_type": "image/png",
+                "content_base64": base64.b64encode(b"THIS IS NOT A REAL PNG IMAGE FILE AT ALL").decode("ascii"),
+            }
+        })
+        self.assertEqual(st, 400)
+        self.assertEqual(err_corrupt["code"], "UNREADABLE_IMAGE")
+
+        # 3. Oversized (> 4 MB) PNG rejected
+        png_header = b"\x89PNG\r\n\x1a\n"
+        oversized = png_header + (b"\x00" * (4 * 1024 * 1024 + 128))
+        st, err_big = student.req("POST", "/api/ai/analyze-screenshot", {
+            "screenshot": {
+                "filename": "huge.png",
+                "mime_type": "image/png",
+                "content_base64": base64.b64encode(oversized).decode("ascii"),
+            }
+        })
+        self.assertEqual(st, 400)
+        self.assertEqual(err_big["code"], "IMAGE_TOO_LARGE")
+
+        # 4. Valid PNG processed transiently (never saved in DB) & honest fallback when GEMINI_API_KEY unset
+        valid_png = png_header + b"\x00\x00\x00\rIHDR" + (b"\x00" * 48)
+        b64_png = base64.b64encode(valid_png).decode("ascii")
+        st, res = student.req("POST", "/api/ai/analyze-screenshot", {
+            "screenshot": {
+                "filename": "fee_pending.png",
+                "mime_type": "image/png",
+                "content_base64": b64_png,
+            },
+            "message": "My fee payment shows pending on the portal",
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(res["assistant_message"]["can_escalate"])
+        self.assertIn("Finance", res["assistant_message"]["suggested_department_name"])
+        # Ensure screenshot bytes/base64 are NOT stored in conversation history
+        st, hist = student.req("GET", f"/api/ai/conversations?conversation_id={res['conversation_id']}")
+        self.assertEqual(st, 200)
+        raw_hist = json.dumps(hist)
+        self.assertNotIn(b64_png, raw_hist)
+        self.assertIn("fee_pending.png", raw_hist)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
