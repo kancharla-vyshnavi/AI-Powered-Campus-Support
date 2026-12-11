@@ -825,6 +825,7 @@ def dispatch_api(
                         "suggested_department_name": reply["suggested_department_name"],
                         "suggested_category": reply["suggested_category"], "can_escalate": True,
                         "feedback": None, "created_at": a_now, "provider_mode": reply["provider_mode"],
+                        "detective_report": reply.get("detective_report"),
                         "ai_notice": reply["ai_notice"], "ai_error_code": reply["ai_error_code"],
                     },
                 })

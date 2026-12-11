@@ -183,6 +183,25 @@ export interface AIConversation {
   updated_at: string;
 }
 
+export interface VisualDetectiveReport {
+  mode: "gemini_vision" | "unavailable";
+  filename: string;
+  problem_detected: string;
+  what_error_means: string;
+  possible_cause: string;
+  recommended_solution: string[];
+  clearly_visible: string[];
+  likely_interpretations: string[];
+  unverifiable_from_screenshot: string[];
+  relevant_department: string;
+  department_id: number | null;
+  department_code: string;
+  category: string;
+  follow_up_prompts: string[];
+  error_code?: string;
+  error_message?: string;
+}
+
 export interface AIMessage {
   id: number;
   conversation_id: number;
@@ -194,6 +213,7 @@ export interface AIMessage {
   can_escalate: number;
   feedback: "helpful" | "unhelpful" | null;
   created_at: string;
+  detective_report?: VisualDetectiveReport | null;
 }
 
 export interface AuditLog {
@@ -1205,16 +1225,64 @@ function validateScreenshotPayload(obj: Record<string, unknown>): {
   };
 }
 
+interface GeminiVisionStructuredResult extends GeminiCallResult {
+  parsed?: {
+    problem_detected: string;
+    what_error_means: string;
+    possible_cause: string;
+    recommended_solution: string[];
+    clearly_visible: string[];
+    likely_interpretations: string[];
+    unverifiable_from_screenshot: string[];
+    relevant_department_code?: string;
+    relevant_department?: string;
+    follow_up_prompts: string[];
+  } | null;
+}
+
+function toStringList(v: unknown, maxItems = 6): string[] {
+  if (!Array.isArray(v)) return typeof v === "string" && v.trim() ? [v.trim()] : [];
+  return v.map((item) => String(item || "").trim()).filter(Boolean).slice(0, maxItems);
+}
+
+function parseVisionJson(rawText: string): GeminiVisionStructuredResult["parsed"] {
+  const cleaned = rawText.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  try {
+    const obj = JSON.parse(cleaned) as Record<string, unknown>;
+    if (!obj || typeof obj !== "object") return null;
+    const problem = String(obj.problem_detected || "").trim();
+    const means = String(obj.what_error_means || "").trim();
+    const cause = String(obj.possible_cause || "").trim();
+    const steps = toStringList(obj.recommended_solution, 6);
+    if (!problem && !means && !steps.length) return null;
+    return {
+      problem_detected: problem || "Issue visible in uploaded screenshot",
+      what_error_means: means || "Please review the visible portal message and follow the troubleshooting steps below.",
+      possible_cause: cause || "A portal session, validation, or department sync issue may have triggered this message.",
+      recommended_solution: steps.length ? steps : ["Refresh the portal in an incognito window and check whether the error persists.", "If unresolved, create a support request with the relevant department."],
+      clearly_visible: toStringList(obj.clearly_visible, 5),
+      likely_interpretations: toStringList(obj.likely_interpretations, 4),
+      unverifiable_from_screenshot: toStringList(obj.unverifiable_from_screenshot, 4),
+      relevant_department_code: String(obj.relevant_department_code || "").trim(),
+      relevant_department: String(obj.relevant_department || "").trim(),
+      follow_up_prompts: toStringList(obj.follow_up_prompts, 3),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function callGeminiVisionAPI(
   store: UniCareStore,
   mimeType: "image/png" | "image/jpeg",
   cleanBase64: string,
   studentNote: string
-): Promise<GeminiCallResult> {
+): Promise<GeminiVisionStructuredResult> {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) {
     return {
       text: null,
+      parsed: null,
       errorCode: "MISSING_KEY",
       errorMessage: "GEMINI_API_KEY is not configured on the server, so live Gemini Vision cannot inspect the screenshot pixels yet.",
     };
@@ -1227,21 +1295,30 @@ async function callGeminiVisionAPI(
     : [configuredModel, "gemini-2.5-flash"];
 
   const visionPrompt =
-    "You are UniCare AI, a university campus technical and student support assistant analyzing a student-uploaded screenshot.\n" +
-    "STRICT HONESTY RULES:\n" +
-    "- ONLY describe errors, text, status badges, URLs, or UI elements that are clearly visible in the screenshot.\n" +
-    "- NEVER claim to have verified account records, payment settlements, or details that are NOT visibly shown in the screenshot.\n" +
-    "- If the image is blurry, cropped, or does not clearly show an error, state that honestly and ask the student for clarification.\n\n" +
-    `Available university departments: ${deptList}.\n` +
-    (studentNote ? `Student's accompanying note: "${studentNote}"\n\n` : "\n") +
-    "Respond clearly in this structure:\n" +
-    "**Visible Issue Detected:** Briefly state what error/message is visible in the screenshot.\n" +
-    "**Simple Explanation:** Explain what this likely means in plain student-friendly language.\n" +
-    "**Step-by-Step Troubleshooting:**\n1. ...\n2. ...\n3. ...\n" +
-    "**Recommended Department:** Name the most relevant university department from the list above if escalation is needed.";
+    "You are UniCare's AI Visual Problem Detective analyzing a university student's uploaded screenshot (such as a campus portal error, payment failure, exam/hall-ticket issue, timetable/attendance issue, or technical error).\n\n" +
+    "STRICT EVIDENCE & HONESTY RULES:\n" +
+    "1. Explicitly distinguish between: (a) Clearly visible information directly shown in the screenshot, (b) Likely interpretations, and (c) Information that CANNOT be verified from the screenshot.\n" +
+    "2. NEVER invent transaction status, bank settlement, payment confirmation, student records, attendance percentages, or facts not visibly present in the screenshot.\n" +
+    "3. If the image is blurry, cropped, or does not show a clear error, state that honestly in clearly_visible and problem_detected.\n" +
+    `4. Match the issue to the most relevant university department from this list ONLY: ${deptList}.\n` +
+    (studentNote ? `5. Student's accompanying note: "${studentNote}"\n\n` : "\n") +
+    "Return ONLY valid JSON matching this exact schema:\n" +
+    "{\n" +
+    '  "problem_detected": "Concise 1-sentence name of the error or problem visibly detected",\n' +
+    '  "what_error_means": "Plain, student-friendly explanation of what this error means",\n' +
+    '  "possible_cause": "Most likely technical or administrative cause (explicitly framed as likely, not guaranteed)",\n' +
+    '  "recommended_solution": ["Step 1 ...", "Step 2 ...", "Step 3 ..."],\n' +
+    '  "clearly_visible": ["Exact visible error text, code, or UI status seen in the screenshot"],\n' +
+    '  "likely_interpretations": ["Likely explanation based on the visible message"],\n' +
+    '  "unverifiable_from_screenshot": ["Backend student records, bank/payment settlement confirmation, or system logs that cannot be verified from this image alone"],\n' +
+    '  "relevant_department_code": "One exact department code from the list above",\n' +
+    '  "relevant_department": "Exact department name from the list above",\n' +
+    '  "follow_up_prompts": ["Short follow-up question 1", "Short follow-up question 2"]\n' +
+    "}";
 
-  let lastResult: GeminiCallResult = {
+  let lastResult: GeminiVisionStructuredResult = {
     text: null,
+    parsed: null,
     errorCode: "SERVICE_UNAVAILABLE",
     errorMessage: "Gemini Vision API is temporarily unavailable.",
   };
@@ -1264,7 +1341,7 @@ async function callGeminiVisionAPI(
               ],
             },
           ],
-          generationConfig: { temperature: 0.2, maxOutputTokens: 650 },
+          generationConfig: { temperature: 0.2, maxOutputTokens: 850, responseMimeType: "application/json" },
         }),
       });
       clearTimeout(timer);
@@ -1272,8 +1349,11 @@ async function callGeminiVisionAPI(
       if (resp.ok) {
         const json = await resp.json();
         const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) return { text: String(text).trim(), errorCode: "NONE", errorMessage: "", modelUsed: model };
-        lastResult = { text: null, errorCode: "SERVICE_UNAVAILABLE", errorMessage: "Gemini Vision returned an empty analysis." };
+        if (text) {
+          const parsed = parseVisionJson(String(text));
+          return { text: String(text).trim(), parsed, errorCode: "NONE", errorMessage: "", modelUsed: model };
+        }
+        lastResult = { text: null, parsed: null, errorCode: "SERVICE_UNAVAILABLE", errorMessage: "Gemini Vision returned an empty analysis." };
         continue;
       }
 
@@ -1283,6 +1363,7 @@ async function callGeminiVisionAPI(
       if (resp.status === 401 || resp.status === 403 || (resp.status === 400 && (rawErr.includes("api key") || rawErr.includes("expired") || rawStatus === "INVALID_ARGUMENT"))) {
         return {
           text: null,
+          parsed: null,
           errorCode: "INVALID_OR_EXPIRED_KEY",
           errorMessage: "Your Gemini API key appears invalid or expired. Please update GEMINI_API_KEY in .env.local or Vercel Environment Variables to enable screenshot analysis.",
         };
@@ -1290,23 +1371,43 @@ async function callGeminiVisionAPI(
       if (resp.status === 429 || rawStatus === "RESOURCE_EXHAUSTED") {
         return {
           text: null,
+          parsed: null,
           errorCode: "QUOTA_EXCEEDED",
           errorMessage: "Gemini Vision API quota or rate limit was exceeded. Please retry shortly or submit a support request with your screenshot attached.",
         };
       }
       if (resp.status === 404) continue;
-      lastResult = { text: null, errorCode: "SERVICE_UNAVAILABLE", errorMessage: `Gemini Vision returned HTTP ${resp.status}.` };
+      lastResult = { text: null, parsed: null, errorCode: "SERVICE_UNAVAILABLE", errorMessage: `Gemini Vision returned HTTP ${resp.status}.` };
     } catch (err) {
       clearTimeout(timer);
       const isAbort = err instanceof Error && err.name === "AbortError";
       lastResult = {
         text: null,
+        parsed: null,
         errorCode: "SERVICE_UNAVAILABLE",
         errorMessage: isAbort ? "Gemini Vision request timed out." : "Could not connect to Gemini Vision API.",
       };
     }
   }
   return lastResult;
+}
+
+function formatDetectiveMarkdown(report: VisualDetectiveReport): string {
+  const steps = report.recommended_solution.map((s, idx) => `${idx + 1}. ${s}`).join("\n");
+  const visible = report.clearly_visible.map((v) => `- ${v}`).join("\n");
+  const interp = report.likely_interpretations.map((v) => `- ${v}`).join("\n");
+  const unverified = report.unverifiable_from_screenshot.map((v) => `- ${v}`).join("\n");
+  return (
+    `**Problem Detected:** ${report.problem_detected}\n\n` +
+    `**What This Error Means:** ${report.what_error_means}\n\n` +
+    `**Possible Cause:** ${report.possible_cause}\n\n` +
+    `**Recommended Solution:**\n${steps}\n\n` +
+    `**Relevant Department:** ${report.relevant_department}\n\n` +
+    `**Clearly Visible in Screenshot:**\n${visible}\n\n` +
+    `**Likely Interpretations:**\n${interp}\n\n` +
+    `**Cannot Be Verified from Screenshot:**\n${unverified}\n\n` +
+    `*Privacy note: Your screenshot (${report.filename}) was analyzed transiently and was not stored permanently.*`
+  );
 }
 
 async function generateAIReply(store: UniCareStore, userMessage: string, history: Array<{ sender: string; content: string }>) {
@@ -1335,15 +1436,22 @@ async function generateAIReply(store: UniCareStore, userMessage: string, history
     };
   }
 
-  const recentUser = history.slice(-4).filter((m) => m.sender === "user").map((m) => m.content);
-  const contextQuery = msg.split(/\s+/).length <= 5 && recentUser.length ? `${recentUser[recentUser.length - 1]} ${msg}` : msg;
+  const recentUser = history.slice(-6).filter((m) => m.sender === "user").map((m) => m.content);
+  const recentDetective = [...history].reverse().find((m) => m.sender === "assistant" && m.content.includes("**Problem Detected:**"));
+  const isFollowUp = msg.split(/\s+/).length <= 10 && (recentUser.length > 0 || Boolean(recentDetective));
+  const contextQuery = isFollowUp
+    ? `${recentUser[recentUser.length - 1] || ""} ${recentDetective ? recentDetective.content.slice(0, 260) : ""} ${msg}`.trim()
+    : msg;
   const articles = searchKnowledgeBase(store, contextQuery, "", null, 3);
   const routing = routeIssue(store, msg, contextQuery);
   const strong = articles.filter((a) => Number(a.relevance_score ?? 0) >= 6.5);
 
-  const contextBlock = strong.length
+  const detectiveHint = recentDetective
+    ? `\n\n[RECENT AI VISUAL PROBLEM DETECTIVE SCREENSHOT ANALYSIS IN THIS CONVERSATION]\n${recentDetective.content.slice(0, 750)}`
+    : "";
+  const contextBlock = (strong.length
     ? strong.map((a) => `[${a.title} | Source: ${a.source_ref} | Dept: ${a.department_name}]\n${a.content}`).join("\n\n")
-    : "No exact verified knowledge-base article matched this query.";
+    : "No exact verified knowledge-base article matched this query.") + detectiveHint;
   const sources = strong.slice(0, 2).map((a) => ({ id: a.id, slug: a.slug, title: a.title, source_ref: a.source_ref, department_name: a.department_name }));
 
   const gemini = await callGeminiAPI(msg, contextBlock, history);
@@ -2042,26 +2150,131 @@ export async function handleApiRequest(
       store.ai_messages.push(userMsg);
 
       const visionRes = await callGeminiVisionAPI(store, validated.mimeType, validated.cleanBase64, studentNote);
-      const analysisContext = visionRes.text ? `${studentNote} ${visionRes.text}` : `${studentNote} ${validated.filename}`;
-      const routing = routeIssue(store, studentNote || validated.filename, analysisContext);
+      const parsed = visionRes.parsed || null;
+      const analysisContext = parsed
+        ? `${studentNote} ${parsed.problem_detected} ${parsed.what_error_means} ${parsed.possible_cause} ${parsed.clearly_visible.join(" ")}`
+        : visionRes.text
+          ? `${studentNote} ${visionRes.text}`
+          : `${studentNote} ${validated.filename}`;
+      const routing = routeIssue(store, studentNote || (parsed?.problem_detected ?? validated.filename), analysisContext);
+
+      // Prefer Gemini's matched valid department code if it exists in our 12 departments
+      const matchedDept = parsed?.relevant_department_code
+        ? store.departments.find((d) => d.code.toUpperCase() === parsed.relevant_department_code?.toUpperCase() && d.is_active === 1)
+        : undefined;
+      const finalDeptId = matchedDept?.id ?? routing.department_id;
+      const finalDeptName = matchedDept?.name ?? routing.department_name;
+      const finalDeptCode = matchedDept?.code ?? routing.department_code;
+      const finalCategory = routing.category || "IT & Technical Support";
+
       const kbMatches = searchKnowledgeBase(store, analysisContext, "", null, 2).filter((a) => Number(a.relevance_score ?? 0) >= 6);
       const sources = kbMatches.map((a) => ({ id: a.id, slug: a.slug, title: a.title, source_ref: a.source_ref, department_name: a.department_name }));
 
-      let finalContent = "";
+      let detectiveReport: VisualDetectiveReport;
       let providerMode = "gemini_vision_grounded";
-      if (visionRes.text) {
-        finalContent = `${visionRes.text}\n\n*Privacy note: Your screenshot (${validated.filename}) was analyzed transiently and was not stored permanently.*`;
+
+      if (parsed) {
+        detectiveReport = {
+          mode: "gemini_vision",
+          filename: validated.filename,
+          problem_detected: parsed.problem_detected,
+          what_error_means: parsed.what_error_means,
+          possible_cause: parsed.possible_cause,
+          recommended_solution: parsed.recommended_solution,
+          clearly_visible: parsed.clearly_visible.length
+            ? parsed.clearly_visible
+            : [`Visible interface/error elements inspected from ${validated.filename}.`],
+          likely_interpretations: parsed.likely_interpretations.length
+            ? parsed.likely_interpretations
+            : [parsed.possible_cause],
+          unverifiable_from_screenshot: parsed.unverifiable_from_screenshot.length
+            ? parsed.unverifiable_from_screenshot
+            : ["Actual bank/payment settlement status, university ERP records, and live backend account status cannot be verified from a screenshot alone."],
+          relevant_department: finalDeptName,
+          department_id: finalDeptId,
+          department_code: finalDeptCode,
+          category: finalCategory,
+          follow_up_prompts: parsed.follow_up_prompts.length
+            ? parsed.follow_up_prompts
+            : [
+                "What details should I include in my support ticket?",
+                `How long does ${finalDeptName} usually take to resolve this?`,
+              ],
+        };
+      } else if (visionRes.text) {
+        detectiveReport = {
+          mode: "gemini_vision",
+          filename: validated.filename,
+          problem_detected: studentNote || `Visual issue inspected in ${validated.filename}`,
+          what_error_means: visionRes.text.slice(0, 420),
+          possible_cause: "Likely a campus portal session, sync, or validation error based on the visible message.",
+          recommended_solution: [
+            "Review the visible error message carefully and follow the suggested steps above.",
+            "Refresh or re-login in an incognito browser session to rule out cached session errors.",
+            `If the error persists, submit a support request to ${finalDeptName} with this screenshot attached.`,
+          ],
+          clearly_visible: [`Screenshot ${validated.filename} was inspected by Gemini Vision.`],
+          likely_interpretations: ["See the explanation above for the likely meaning of the visible message."],
+          unverifiable_from_screenshot: ["Backend student records, bank/payment settlement confirmation, and server logs cannot be verified from a screenshot alone."],
+          relevant_department: finalDeptName,
+          department_id: finalDeptId,
+          department_code: finalDeptCode,
+          category: finalCategory,
+          follow_up_prompts: [
+            "Explain the recommended steps in simpler terms",
+            "What should I attach when creating a support request?",
+          ],
+        };
       } else {
         providerMode = "vision_unavailable";
-        const kbHint = kbMatches.length
-          ? `\n\nBased on your note, here is related verified university guidance (**${kbMatches[0].title}**):\n${kbMatches[0].content.trim()}`
-          : "";
-        finalContent =
-          `**Screenshot Analysis Unavailable (${visionRes.errorCode}):** ${visionRes.errorMessage}\n\n` +
-          `Because live Gemini Vision could not inspect the image pixels right now, I cannot confirm what is visible inside **${validated.filename}**.\n\n` +
-          `1. Describe the exact error message or code shown on your screen in the chat box below so I can match verified university troubleshooting steps.\n` +
-          `2. Or click **Create Support Request** below — you can attach the screenshot directly for **${routing.department_name}** staff to review.${kbHint}`;
+        const kbSteps = kbMatches.length
+          ? kbMatches[0].content.split(/\n+/).map((l) => l.replace(/^\d+\.\s*/, "").trim()).filter(Boolean).slice(0, 4)
+          : [];
+        detectiveReport = {
+          mode: "unavailable",
+          filename: validated.filename,
+          problem_detected: studentNote
+            ? `Live Gemini Vision unavailable (${visionRes.errorCode}) — routed using your note: "${studentNote.slice(0, 90)}"`
+            : `Live Gemini Vision unavailable (${visionRes.errorCode}) — image pixels could not be inspected`,
+          what_error_means: `${visionRes.errorMessage} Because live vision inspection could not read the pixels of ${validated.filename}, UniCare will not guess or invent what error text appears in the image.`,
+          possible_cause: kbMatches.length
+            ? `Based solely on your written description (not verified from the screenshot pixels), this resembles: ${kbMatches[0].title}.`
+            : "Cannot determine the visual error cause until live Gemini Vision is enabled or you type the exact error message shown on screen.",
+          recommended_solution: kbSteps.length
+            ? [
+                ...kbSteps,
+                `If unresolved, click Create Support Request below to send this directly to ${finalDeptName} with your screenshot attached.`,
+              ]
+            : [
+                "Type the exact error text or code visible on your screen in the chat box so UniCare can match verified university troubleshooting guides.",
+                "Try reloading the campus portal in a fresh incognito/private browser window to rule out expired cookies.",
+                `Click Create Support Request below to route this issue to ${finalDeptName} and attach ${validated.filename} for staff review.`,
+              ],
+          clearly_visible: [
+            `Uploaded file received and validated (${validated.filename}, ${Math.max(1, Math.round(validated.sizeBytes / 1024))} KB, valid ${validated.mimeType}).`,
+            `No visual text inside the screenshot has been verified yet because live Gemini Vision returned ${visionRes.errorCode}.`,
+          ],
+          likely_interpretations: studentNote
+            ? [`Based on your text note only, this likely belongs to ${finalDeptName}.`]
+            : ["No interpretation made yet — type the error message shown in your screenshot or configure GEMINI_API_KEY for visual inspection."],
+          unverifiable_from_screenshot: [
+            "Visual error text/codes inside the screenshot (pending live Gemini Vision key).",
+            "Actual bank/payment confirmation, transaction status, attendance logs, or official student database records.",
+          ],
+          relevant_department: finalDeptName,
+          department_id: finalDeptId,
+          department_code: finalDeptCode,
+          category: finalCategory,
+          follow_up_prompts: [
+            "What error text should I share so you can troubleshoot it?",
+            `What information does ${finalDeptName} need in my ticket?`,
+          ],
+          error_code: visionRes.errorCode,
+          error_message: visionRes.errorMessage,
+        };
       }
+
+      const finalContent = formatDetectiveMarkdown(detectiveReport);
 
       const aiMsg: AIMessage = {
         id: allocId(store, "ai_messages"),
@@ -2069,11 +2282,12 @@ export async function handleApiRequest(
         sender: "assistant",
         content: finalContent,
         sources,
-        suggested_department_id: routing.department_id,
-        suggested_category: routing.category || "IT & Technical Support",
+        suggested_department_id: finalDeptId,
+        suggested_category: finalCategory,
         can_escalate: 1,
         feedback: null,
         created_at: utcNowIso(),
+        detective_report: detectiveReport,
       };
       store.ai_messages.push(aiMsg);
       logAudit(store, u.id, u.full_name, u.role, "AI_SCREENSHOT_ANALYZED", "ai_conversation", conv.id, { filename: validated.filename, size_bytes: validated.sizeBytes, mode: providerMode }, ip);
@@ -2086,9 +2300,10 @@ export async function handleApiRequest(
           user_message: userMsg,
           assistant_message: {
             ...aiMsg,
-            suggested_department_name: routing.department_name,
+            suggested_department_name: finalDeptName,
             can_escalate: true,
             provider_mode: providerMode,
+            detective_report: detectiveReport,
             ai_notice: visionRes.errorCode !== "NONE" ? visionRes.errorMessage : "",
             ai_error_code: visionRes.errorCode,
           },

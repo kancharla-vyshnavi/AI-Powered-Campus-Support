@@ -289,11 +289,12 @@ def generate_ai_reply(
             "provider_mode": get_ai_provider_status()["mode"],
         }
 
-    # Combine recent user context for follow-up understanding
-    recent_user_msgs = [m["content"] for m in history[-4:] if m.get("sender") == "user"]
+    # Combine recent user & AI Visual Problem Detective context for follow-up understanding
+    recent_user_msgs = [m["content"] for m in history[-6:] if m.get("sender") == "user"]
+    recent_detective = next((m["content"] for m in reversed(history) if m.get("sender") == "assistant" and "**Problem Detected:**" in (m.get("content") or "")), "")
     context_query = msg
-    if len(msg.split()) <= 5 and recent_user_msgs:
-        context_query = f"{recent_user_msgs[-1]} {msg}"
+    if len(msg.split()) <= 10 and (recent_user_msgs or recent_detective):
+        context_query = f"{recent_user_msgs[-1] if recent_user_msgs else ''} {recent_detective[:260]} {msg}".strip()
 
     articles = search_knowledge_base(conn, context_query, limit=3)
     routing = route_issue(conn, title=msg, description=context_query)
@@ -303,6 +304,8 @@ def generate_ai_reply(
         f"[{a['title']} | Source: {a['source_ref']} | Dept: {a['department_name']}]\n{a['content']}"
         for a in strong_matches
     ) or "No exact verified knowledge-base article matched this query."
+    if recent_detective:
+        context_block += f"\n\n[RECENT AI VISUAL PROBLEM DETECTIVE SCREENSHOT ANALYSIS]\n{recent_detective[:750]}"
 
     sources = [
         {
@@ -387,6 +390,37 @@ def generate_ai_reply(
     }
 
 
+def _parse_detective_json(raw_text: str) -> Optional[Dict[str, Any]]:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw_text or "").strip(), flags=re.IGNORECASE)
+    try:
+        obj = json.loads(cleaned)
+        if not isinstance(obj, dict):
+            return None
+        def _to_list(val: Any, limit: int = 6) -> List[str]:
+            if isinstance(val, list):
+                return [str(x).strip() for x in val if str(x).strip()][:limit]
+            return [str(val).strip()] if isinstance(val, str) and val.strip() else []
+        problem = str(obj.get("problem_detected") or "").strip()
+        means = str(obj.get("what_error_means") or "").strip()
+        steps = _to_list(obj.get("recommended_solution"), 6)
+        if not problem and not means and not steps:
+            return None
+        return {
+            "problem_detected": problem or "Issue visible in uploaded screenshot",
+            "what_error_means": means or "Please review the visible portal message and follow the recommended steps.",
+            "possible_cause": str(obj.get("possible_cause") or "").strip() or "A campus portal session, sync, or validation error likely caused this message.",
+            "recommended_solution": steps or ["Refresh the portal in an incognito window and retry.", "If unresolved, create a support request with the relevant department."],
+            "clearly_visible": _to_list(obj.get("clearly_visible"), 5),
+            "likely_interpretations": _to_list(obj.get("likely_interpretations"), 4),
+            "unverifiable_from_screenshot": _to_list(obj.get("unverifiable_from_screenshot"), 4),
+            "relevant_department_code": str(obj.get("relevant_department_code") or "").strip(),
+            "relevant_department": str(obj.get("relevant_department") or "").strip(),
+            "follow_up_prompts": _to_list(obj.get("follow_up_prompts"), 3),
+        }
+    except Exception:
+        return None
+
+
 def analyze_screenshot_with_gemini(
     conn: sqlite3.Connection,
     filename: str,
@@ -396,10 +430,11 @@ def analyze_screenshot_with_gemini(
 ) -> Dict[str, Any]:
     """Analyze a screenshot transiently via Gemini Vision without persisting raw image bytes."""
     gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    depts = [dict(r) for r in conn.execute("SELECT name, code FROM departments WHERE is_active = 1").fetchall()]
+    depts = [dict(r) for r in conn.execute("SELECT id, name, code FROM departments WHERE is_active = 1").fetchall()]
     dept_list = ", ".join(f"{d['name']} ({d['code']})" for d in depts)
 
     vision_text = None
+    parsed = None
     error_code = "NONE"
     error_msg = ""
 
@@ -410,15 +445,19 @@ def analyze_screenshot_with_gemini(
         primary_model = (os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip()
         models = ["gemini-2.5-flash", "gemini-2.0-flash"] if primary_model == "gemini-2.5-flash" else [primary_model, "gemini-2.5-flash"]
         prompt = (
-            "You are UniCare AI analyzing a student screenshot. ONLY report errors, text, or UI visible in the screenshot. "
-            "Never invent details not visible. Provide: Visible Issue Detected, Simple Explanation, Step-by-Step Troubleshooting, "
-            f"and Recommended Department from: {dept_list}."
+            "You are UniCare's AI Visual Problem Detective analyzing a student screenshot. "
+            "Explicitly distinguish clearly_visible information, likely_interpretations, and unverifiable_from_screenshot facts. "
+            "NEVER invent payment confirmation, transaction status, student records, or facts not visibly shown. "
+            f"Choose relevant_department_code ONLY from: {dept_list}. "
+            "Return ONLY valid JSON with keys: problem_detected, what_error_means, possible_cause, "
+            "recommended_solution (array), clearly_visible (array), likely_interpretations (array), "
+            "unverifiable_from_screenshot (array), relevant_department_code, relevant_department, follow_up_prompts (array)."
         )
         if student_note:
             prompt += f"\nStudent note: {student_note}"
         payload = json.dumps({
             "contents": [{"parts": [{"text": prompt}, {"inlineData": {"mimeType": mime_type, "data": clean_base64}}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 650},
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 850, "responseMimeType": "application/json"},
         }).encode("utf-8")
 
         for model in models:
@@ -428,6 +467,7 @@ def analyze_screenshot_with_gemini(
                 with urllib.request.urlopen(req, timeout=16) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     vision_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    parsed = _parse_detective_json(vision_text)
                     break
             except urllib.error.HTTPError as he:
                 if he.code in (400, 401, 403):
@@ -444,31 +484,83 @@ def analyze_screenshot_with_gemini(
                 error_code = "SERVICE_UNAVAILABLE"
                 error_msg = "Could not connect to Gemini Vision API."
 
-    analysis_ctx = f"{student_note} {vision_text or filename}"
-    routing = route_issue(conn, title=student_note or filename, description=analysis_ctx)
+    analysis_ctx = (
+        f"{student_note} {parsed['problem_detected']} {parsed['what_error_means']} {parsed['possible_cause']}"
+        if parsed else f"{student_note} {vision_text or filename}"
+    )
+    routing = route_issue(conn, title=student_note or (parsed["problem_detected"] if parsed else filename), description=analysis_ctx)
+    matched_dept = next((d for d in depts if parsed and d["code"].upper() == parsed["relevant_department_code"].upper()), None)
+    final_dept_id = matched_dept["id"] if matched_dept else routing.get("department_id")
+    final_dept_name = matched_dept["name"] if matched_dept else routing.get("department_name", "")
+    final_dept_code = matched_dept["code"] if matched_dept else routing.get("department_code", "")
+    final_category = routing.get("category") or "IT & Technical Support"
+
     kb_matches = [a for a in search_knowledge_base(conn, analysis_ctx, limit=2) if a.get("relevance_score", 0) >= 6.0]
     sources = [{"id": a["id"], "slug": a["slug"], "title": a["title"], "source_ref": a["source_ref"], "department_name": a["department_name"]} for a in kb_matches]
 
-    if vision_text:
-        content = f"{vision_text}\n\n*Privacy note: Your screenshot ({filename}) was analyzed transiently and was not stored permanently.*"
+    if parsed:
         mode = "gemini_vision_grounded"
+        detective_report = {
+            "mode": "gemini_vision",
+            "filename": filename,
+            "problem_detected": parsed["problem_detected"],
+            "what_error_means": parsed["what_error_means"],
+            "possible_cause": parsed["possible_cause"],
+            "recommended_solution": parsed["recommended_solution"],
+            "clearly_visible": parsed["clearly_visible"] or [f"Visible elements inspected in {filename}."],
+            "likely_interpretations": parsed["likely_interpretations"] or [parsed["possible_cause"]],
+            "unverifiable_from_screenshot": parsed["unverifiable_from_screenshot"] or ["Backend student records, bank/payment settlement confirmation, and server logs cannot be verified from a screenshot alone."],
+            "relevant_department": final_dept_name,
+            "department_id": final_dept_id,
+            "department_code": final_dept_code,
+            "category": final_category,
+            "follow_up_prompts": parsed["follow_up_prompts"] or ["What details should I include in my support ticket?", f"How long does {final_dept_name} usually take to resolve this?"],
+        }
     else:
         mode = "vision_unavailable"
-        content = (
-            f"**Screenshot Analysis Unavailable ({error_code}):** {error_msg}\n\n"
-            f"Because live Gemini Vision could not inspect the image pixels right now, I cannot confirm what is visible inside **{filename}**.\n\n"
-            f"1. Type the error text shown on your screen so I can match verified university troubleshooting steps.\n"
-            f"2. Or click **Create Support Request** below to route this directly to **{routing['department_name']}**."
-        )
+        kb_steps = [re.sub(r"^\d+\.\s*", "", l).strip() for l in (kb_matches[0]["content"].splitlines() if kb_matches else []) if l.strip()][:4]
+        detective_report = {
+            "mode": "unavailable",
+            "filename": filename,
+            "problem_detected": f"Live Gemini Vision unavailable ({error_code}) — routed using your note: \"{student_note[:90]}\"" if student_note else f"Live Gemini Vision unavailable ({error_code}) — image pixels could not be inspected",
+            "what_error_means": f"{error_msg} Because live vision inspection could not read the pixels of {filename}, UniCare will not guess or invent what appears in the image.",
+            "possible_cause": f"Based solely on your written description (not verified from the screenshot pixels), this resembles: {kb_matches[0]['title']}." if kb_matches else "Cannot determine the visual error cause until live Gemini Vision is enabled or you type the exact error message shown on screen.",
+            "recommended_solution": (kb_steps + [f"If unresolved, click Create Support Request below to send this directly to {final_dept_name}."]) if kb_steps else [
+                "Type the exact error text or code visible on your screen so UniCare can match verified troubleshooting guides.",
+                "Reload the campus portal in a fresh incognito browser window to rule out expired cookies.",
+                f"Click Create Support Request below to route this issue to {final_dept_name} and attach {filename}.",
+            ],
+            "clearly_visible": [f"Uploaded file validated ({filename}, valid {mime_type}).", f"No visual text verified yet because live Gemini Vision returned {error_code}."],
+            "likely_interpretations": [f"Based on your text note only, this likely belongs to {final_dept_name}."] if student_note else ["No interpretation made yet — type the visible error text or configure GEMINI_API_KEY."],
+            "unverifiable_from_screenshot": ["Visual error text/codes inside the screenshot (pending live Gemini Vision key).", "Actual bank/payment confirmation, transaction status, attendance logs, or official student database records."],
+            "relevant_department": final_dept_name,
+            "department_id": final_dept_id,
+            "department_code": final_dept_code,
+            "category": final_category,
+            "follow_up_prompts": ["What error text should I share so you can troubleshoot it?", f"What information does {final_dept_name} need in my ticket?"],
+            "error_code": error_code,
+            "error_message": error_msg,
+        }
+
+    steps_md = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(detective_report["recommended_solution"]))
+    content = (
+        f"**Problem Detected:** {detective_report['problem_detected']}\n\n"
+        f"**What This Error Means:** {detective_report['what_error_means']}\n\n"
+        f"**Possible Cause:** {detective_report['possible_cause']}\n\n"
+        f"**Recommended Solution:**\n{steps_md}\n\n"
+        f"**Relevant Department:** {detective_report['relevant_department']}\n\n"
+        f"*Privacy note: Your screenshot ({filename}) was analyzed transiently and was not stored permanently.*"
+    )
 
     return {
         "content": content,
         "sources": sources,
-        "suggested_department_id": routing.get("department_id"),
-        "suggested_department_name": routing.get("department_name", ""),
-        "suggested_category": routing.get("category") or "IT & Technical Support",
+        "suggested_department_id": final_dept_id,
+        "suggested_department_name": final_dept_name,
+        "suggested_category": final_category,
         "can_escalate": True,
         "provider_mode": mode,
+        "detective_report": detective_report,
         "ai_notice": error_msg,
         "ai_error_code": error_code,
     }

@@ -363,6 +363,31 @@ class UniCareEndToEndTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(res["assistant_message"]["can_escalate"])
         self.assertIn("Finance", res["assistant_message"]["suggested_department_name"])
+        # Verify AI Visual Problem Detective structured report fields
+        rep = res["assistant_message"].get("detective_report")
+        self.assertIsInstance(rep, dict)
+        for key in (
+            "problem_detected",
+            "what_error_means",
+            "possible_cause",
+            "recommended_solution",
+            "clearly_visible",
+            "likely_interpretations",
+            "unverifiable_from_screenshot",
+            "relevant_department",
+            "follow_up_prompts",
+        ):
+            self.assertIn(key, rep)
+            self.assertTrue(rep[key], f"Empty detective_report field: {key}")
+
+        # Verify follow-up question in the same conversation works in context
+        st_fu, fu = student.req("POST", "/api/ai/chat", {
+            "conversation_id": res["conversation_id"],
+            "message": "What details should I attach for Finance?",
+        })
+        self.assertEqual(st_fu, 200)
+        self.assertTrue(fu["assistant_message"]["content"])
+
         # Ensure screenshot bytes/base64 are NOT stored in conversation history
         st, hist = student.req("GET", f"/api/ai/conversations?conversation_id={res['conversation_id']}")
         self.assertEqual(st, 200)
