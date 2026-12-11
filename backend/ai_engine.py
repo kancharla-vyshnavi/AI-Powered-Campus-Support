@@ -186,100 +186,65 @@ def smart_search(conn: sqlite3.Connection, query: str) -> Dict[str, Any]:
 
 
 def get_ai_provider_status() -> Dict[str, Any]:
-    if os.environ.get("GEMINI_API_KEY"):
+    key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    model = (os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip()
+    if key:
         return {
             "mode": "gemini_api_grounded",
-            "label": "Google Gemini API (KB-Grounded)",
+            "provider": "Google Gemini",
+            "model": model,
+            "label": f"Google Gemini API ({model}, KB-Grounded)",
             "external_configured": True,
-        }
-    if os.environ.get("OPENAI_API_KEY"):
-        return {
-            "mode": "openai_api_grounded",
-            "label": "OpenAI API (KB-Grounded)",
-            "external_configured": True,
+            "status": "configured",
         }
     return {
         "mode": "verified_kb_grounded",
-        "label": "Verified Knowledge-Base Grounded Engine (Local Fallback)",
+        "provider": "Google Gemini (Key Required)",
+        "model": model,
+        "label": "Verified Knowledge-Base Engine (Set GEMINI_API_KEY for live Gemini)",
         "external_configured": False,
+        "status": "missing_key",
     }
 
 
 def _call_external_llm(prompt: str, context_block: str, history: List[Dict[str, str]]) -> Optional[str]:
-    """Optionally call Gemini or OpenAI if an API key is configured; returns None on unavailability."""
-    gemini_key = os.environ.get("GEMINI_API_KEY")
-    if gemini_key:
+    """Call Google Gemini API exclusively when GEMINI_API_KEY is configured; returns None on error/quota."""
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not gemini_key:
+        return None
+    primary_model = (os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip()
+    models = ["gemini-2.5-flash", "gemini-2.0-flash"] if primary_model == "gemini-2.5-flash" else [primary_model, "gemini-2.5-flash"]
+
+    system_text = (
+        "You are UniCare AI, the official AI Support Assistant for a university student support portal. "
+        "Answer ONLY using the verified university knowledge base excerpts provided below. "
+        "Do NOT invent university policies, fees, dates, or procedures. "
+        "Be concise, warm, structured with numbered steps when helpful, and if the verified excerpts do not "
+        "fully resolve the student's issue, clearly say so and ask if they would like to create a support request.\n\n"
+        f"VERIFIED UNIVERSITY KNOWLEDGE BASE:\n{context_block}"
+    )
+    hist_text = "\n".join(f"{m['sender'].upper()}: {m['content']}" for m in history[-6:])
+    full_prompt = f"{system_text}\n\nRECENT CONVERSATION:\n{hist_text}\n\nSTUDENT QUESTION:\n{prompt}"
+    body = json.dumps({
+        "contents": [{"parts": [{"text": full_prompt}]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 500},
+    }).encode("utf-8")
+
+    for model in models:
         try:
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"gemini-2.0-flash:generateContent?key={gemini_key}"
-            )
-            system_text = (
-                "You are UniCare AI, the official AI Support Assistant for a university student support portal. "
-                "Answer ONLY using the verified university knowledge base excerpts provided below. "
-                "Do NOT invent university policies, fees, dates, or procedures. "
-                "Be concise, warm, structured with numbered steps when helpful, and if the verified excerpts do not "
-                "fully resolve the student's issue, clearly say so and ask if they would like to create a support request.\n\n"
-                f"VERIFIED UNIVERSITY KNOWLEDGE BASE:\n{context_block}"
-            )
-            hist_text = "\n".join(
-                f"{m['sender'].upper()}: {m['content']}" for m in history[-6:]
-            )
-            full_prompt = f"{system_text}\n\nRECENT CONVERSATION:\n{hist_text}\n\nSTUDENT QUESTION:\n{prompt}"
-            body = json.dumps({
-                "contents": [{"parts": [{"text": full_prompt}]}],
-                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 450},
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                url, data=body, headers={"Content-Type": "application/json"}, method="POST"
-            )
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, timeout=12) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if text:
+                    return text
+        except urllib.error.HTTPError as he:
+            if he.code in (400, 401, 403, 429):
+                return None
+            continue
         except Exception:
-            return None
-
-    openai_key = os.environ.get("OPENAI_API_KEY")
-    if openai_key:
-        try:
-            messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are UniCare AI, an official university student support assistant. "
-                        "Use ONLY the verified university knowledge base provided. Never invent fees, deadlines, or policies. "
-                        "Use clear numbered steps when giving instructions, and offer to create a support ticket when appropriate.\n\n"
-                        f"VERIFIED KNOWLEDGE BASE:\n{context_block}"
-                    ),
-                }
-            ]
-            for m in history[-6:]:
-                messages.append({
-                    "role": "user" if m["sender"] == "user" else "assistant",
-                    "content": m["content"],
-                })
-            messages.append({"role": "user", "content": prompt})
-            body = json.dumps({
-                "model": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-                "messages": messages,
-                "temperature": 0.2,
-                "max_tokens": 450,
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                "https://api.openai.com/v1/chat/completions",
-                data=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {openai_key}",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data["choices"][0]["message"]["content"].strip()
-        except Exception:
-            return None
-
+            continue
     return None
 
 

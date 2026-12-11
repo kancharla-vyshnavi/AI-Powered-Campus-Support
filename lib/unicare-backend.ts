@@ -1008,61 +1008,146 @@ function searchKnowledgeBase(
 }
 
 function getAIProviderStatus() {
-  if (process.env.GEMINI_API_KEY) {
-    return { mode: "gemini_api_grounded", label: "Google Gemini API (KB-Grounded)", external_configured: true };
+  const key = (process.env.GEMINI_API_KEY || "").trim();
+  const model = (process.env.GEMINI_MODEL || "gemini-2.0-flash").trim();
+  if (key) {
+    return {
+      mode: "gemini_api_grounded",
+      provider: "Google Gemini",
+      model,
+      label: `Google Gemini API (${model}, KB-Grounded)`,
+      external_configured: true,
+      status: "configured",
+      message: "GEMINI_API_KEY detected in server environment.",
+    };
   }
-  if (process.env.OPENAI_API_KEY) {
-    return { mode: "openai_api_grounded", label: "OpenAI API (KB-Grounded)", external_configured: true };
-  }
-  return { mode: "verified_kb_grounded", label: "Verified Knowledge-Base Grounded Engine (Local Fallback)", external_configured: false };
+  return {
+    mode: "verified_kb_grounded",
+    provider: "Google Gemini (Key Required)",
+    model,
+    label: "Verified Knowledge-Base Engine (Set GEMINI_API_KEY for live Gemini)",
+    external_configured: false,
+    status: "missing_key",
+    message: "GEMINI_API_KEY is not configured in server environment variables. Add a valid key in .env.local or Vercel Environment Variables.",
+  };
 }
 
-async function callExternalLLM(prompt: string, contextBlock: string, history: Array<{ sender: string; content: string }>): Promise<string | null> {
-  if (process.env.GEMINI_API_KEY) {
+interface GeminiCallResult {
+  text: string | null;
+  errorCode: "NONE" | "MISSING_KEY" | "INVALID_OR_EXPIRED_KEY" | "QUOTA_EXCEEDED" | "SERVICE_UNAVAILABLE";
+  errorMessage: string;
+  modelUsed?: string;
+}
+
+async function callGeminiAPI(
+  prompt: string,
+  contextBlock: string,
+  history: Array<{ sender: string; content: string }>
+): Promise<GeminiCallResult> {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    return {
+      text: null,
+      errorCode: "MISSING_KEY",
+      errorMessage: "GEMINI_API_KEY is not configured. Using Verified Knowledge-Base grounded guidance.",
+    };
+  }
+
+  const configuredModel = (process.env.GEMINI_MODEL || "gemini-2.0-flash").trim();
+  const modelsToTry = configuredModel === "gemini-2.5-flash"
+    ? ["gemini-2.5-flash", "gemini-2.0-flash"]
+    : [configuredModel, "gemini-2.5-flash"];
+
+  const histText = history.slice(-6).map((m) => `${m.sender.toUpperCase()}: ${m.content}`).join("\n");
+  const fullPrompt =
+    "You are UniCare AI, the official AI Support Assistant for a university student support portal. " +
+    "Answer ONLY using the verified university knowledge base excerpts provided below. " +
+    "Do NOT invent university policies, fees, dates, or procedures. " +
+    "Be clear, concise, and structured with numbered steps when helpful.\n\n" +
+    `VERIFIED UNIVERSITY KNOWLEDGE BASE:\n${contextBlock}\n\n` +
+    `RECENT CONVERSATION:\n${histText}\n\n` +
+    `STUDENT QUESTION:\n${prompt}`;
+
+  let lastResult: GeminiCallResult = {
+    text: null,
+    errorCode: "SERVICE_UNAVAILABLE",
+    errorMessage: "Gemini API is temporarily unavailable. Using Verified Knowledge-Base grounded guidance.",
+  };
+
+  for (const model of modelsToTry) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${process.env.GEMINI_API_KEY}`;
-      const histText = history.slice(-6).map((m) => `${m.sender.toUpperCase()}: ${m.content}`).join("\n");
-      const fullPrompt = `You are UniCare AI, the official AI Support Assistant for a university student support portal. Answer ONLY using the verified university knowledge base excerpts provided below. Do NOT invent university policies, fees, dates, or procedures.\n\nVERIFIED UNIVERSITY KNOWLEDGE BASE:\n${contextBlock}\n\nRECENT CONVERSATION:\n${histText}\n\nSTUDENT QUESTION:\n${prompt}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       const resp = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contents: [{ parts: [{ text: fullPrompt }] }], generationConfig: { temperature: 0.2, maxOutputTokens: 450 } }),
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: fullPrompt }] }],
+          generationConfig: { temperature: 0.2, maxOutputTokens: 500 },
+        }),
       });
+      clearTimeout(timer);
+
       if (resp.ok) {
         const json = await resp.json();
         const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) return String(text).trim();
+        if (text) {
+          return { text: String(text).trim(), errorCode: "NONE", errorMessage: "", modelUsed: model };
+        }
+        lastResult = {
+          text: null,
+          errorCode: "SERVICE_UNAVAILABLE",
+          errorMessage: "Gemini returned an empty response. Falling back to Verified Knowledge-Base guidance.",
+        };
+        continue;
       }
-    } catch {
-      return null;
+
+      const errPayload = await resp.json().catch(() => ({}));
+      const rawErr = String(errPayload?.error?.message || "").toLowerCase();
+      const rawStatus = String(errPayload?.error?.status || "").toUpperCase();
+
+      if (
+        resp.status === 401 ||
+        resp.status === 403 ||
+        (resp.status === 400 && (rawErr.includes("api key") || rawErr.includes("expired") || rawStatus === "INVALID_ARGUMENT"))
+      ) {
+        return {
+          text: null,
+          errorCode: "INVALID_OR_EXPIRED_KEY",
+          errorMessage: "Your Gemini API key appears invalid or expired. Please update GEMINI_API_KEY in .env.local / Vercel Environment Variables.",
+        };
+      }
+      if (resp.status === 429 || rawStatus === "RESOURCE_EXHAUSTED") {
+        return {
+          text: null,
+          errorCode: "QUOTA_EXCEEDED",
+          errorMessage: "Gemini API quota or rate limit exceeded. Showing Verified Knowledge-Base guidance instead.",
+        };
+      }
+      if (resp.status === 404) {
+        // Try next model fallback
+        continue;
+      }
+      lastResult = {
+        text: null,
+        errorCode: "SERVICE_UNAVAILABLE",
+        errorMessage: `Gemini API returned HTTP ${resp.status}. Showing Verified Knowledge-Base guidance.`,
+      };
+    } catch (err) {
+      clearTimeout(timer);
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      lastResult = {
+        text: null,
+        errorCode: "SERVICE_UNAVAILABLE",
+        errorMessage: isAbort
+          ? "Gemini API request timed out. Showing Verified Knowledge-Base guidance."
+          : "Could not reach Gemini API. Showing Verified Knowledge-Base guidance.",
+      };
     }
   }
-  if (process.env.OPENAI_API_KEY) {
-    try {
-      const resp = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-        body: JSON.stringify({
-          model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-          temperature: 0.2,
-          max_tokens: 450,
-          messages: [
-            { role: "system", content: `You are UniCare AI, an official university student support assistant. Use ONLY the verified university knowledge base below. Never invent policies, fees, or deadlines.\n\n${contextBlock}` },
-            ...history.slice(-6).map((m) => ({ role: m.sender === "user" ? "user" : "assistant", content: m.content })),
-            { role: "user", content: prompt },
-          ],
-        }),
-      });
-      if (resp.ok) {
-        const json = await resp.json();
-        const text = json?.choices?.[0]?.message?.content;
-        if (text) return String(text).trim();
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
+  return lastResult;
 }
 
 async function generateAIReply(store: UniCareStore, userMessage: string, history: Array<{ sender: string; content: string }>) {
@@ -1102,18 +1187,22 @@ async function generateAIReply(store: UniCareStore, userMessage: string, history
     : "No exact verified knowledge-base article matched this query.";
   const sources = strong.slice(0, 2).map((a) => ({ id: a.id, slug: a.slug, title: a.title, source_ref: a.source_ref, department_name: a.department_name }));
 
-  const external = await callExternalLLM(msg, contextBlock, history);
-  if (external) {
+  const gemini = await callGeminiAPI(msg, contextBlock, history);
+  if (gemini.text) {
     return {
-      content: external,
+      content: gemini.text,
       sources,
       suggested_department_id: routing.department_id,
       suggested_department_name: routing.department_name,
       suggested_category: routing.category,
       can_escalate: true,
-      provider_mode: getAIProviderStatus().mode,
+      provider_mode: "gemini_api_grounded",
+      ai_notice: "",
+      ai_error_code: "NONE",
     };
   }
+
+  const aiNotice = gemini.errorCode !== "NONE" ? gemini.errorMessage : "";
 
   if (strong.length > 0) {
     const primary = strong[0];
@@ -1128,6 +1217,8 @@ async function generateAIReply(store: UniCareStore, userMessage: string, history
       suggested_category: primary.category,
       can_escalate: true,
       provider_mode: "verified_kb_grounded",
+      ai_notice: aiNotice,
+      ai_error_code: gemini.errorCode,
     };
   }
 
@@ -1143,6 +1234,8 @@ async function generateAIReply(store: UniCareStore, userMessage: string, history
     suggested_category: routing.category || "Administrative Services",
     can_escalate: true,
     provider_mode: "verified_kb_grounded",
+    ai_notice: aiNotice,
+    ai_error_code: gemini.errorCode,
   };
 }
 
@@ -1740,6 +1833,12 @@ export async function handleApiRequest(
       return { status: 200, json: { ok: true } };
     }
 
+    // AI STATUS DIAGNOSTIC
+    if (method === "GET" && apiPath === "/api/ai/status") {
+      requireAuth();
+      return { status: 200, json: { provider: getAIProviderStatus() } };
+    }
+
     // AI SUPPORT ASSISTANT
     if (method === "GET" && apiPath === "/api/ai/conversations") {
       const u = requireAuth();
@@ -1804,7 +1903,14 @@ export async function handleApiRequest(
         json: {
           conversation_id: conv.id,
           user_message: userMsg,
-          assistant_message: { ...aiMsg, suggested_department_name: reply.suggested_department_name, can_escalate: Boolean(aiMsg.can_escalate), provider_mode: reply.provider_mode },
+          assistant_message: {
+            ...aiMsg,
+            suggested_department_name: reply.suggested_department_name,
+            can_escalate: Boolean(aiMsg.can_escalate),
+            provider_mode: reply.provider_mode,
+            ai_notice: "ai_notice" in reply ? reply.ai_notice : "",
+            ai_error_code: "ai_error_code" in reply ? reply.ai_error_code : "NONE",
+          },
         },
       };
     }
