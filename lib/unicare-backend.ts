@@ -1027,6 +1027,44 @@ function searchKnowledgeBase(
   return scored.slice(0, limit);
 }
 
+const SUPPORTED_VOICE_LANGUAGES: Record<string, string> = {
+  "en-IN": "English (India)",
+  "en-US": "English (US)",
+  "te-IN": "Telugu (తెలుగు)",
+  "hi-IN": "Hindi (हिन्दी)",
+  "ta-IN": "Tamil (தமிழ்)",
+  "kn-IN": "Kannada (ಕನ್ನಡ)",
+  "ml-IN": "Malayalam (മലയാളം)",
+  "mr-IN": "Marathi (मराठी)",
+  "bn-IN": "Bengali (বাংলা)",
+  "gu-IN": "Gujarati (ગુજરાતી)",
+  "pa-IN": "Punjabi (ਪੰਜਾਬੀ)",
+  "ur-IN": "Urdu (اردو)",
+  "or-IN": "Odia (ଓଡ଼ିଆ)",
+  "as-IN": "Assamese (অসমীয়া)",
+  "es-ES": "Spanish (Español)",
+  "fr-FR": "French (Français)",
+  "de-DE": "German (Deutsch)",
+  "ar-SA": "Arabic (العربية)",
+  "zh-CN": "Chinese (中文)",
+  "ja-JP": "Japanese (日本語)",
+  "ko-KR": "Korean (한국어)",
+  "pt-BR": "Portuguese (Português)",
+  "ru-RU": "Russian (Русский)",
+  "it-IT": "Italian (Italiano)",
+  "id-ID": "Indonesian (Bahasa Indonesia)",
+  "tr-TR": "Turkish (Türkçe)",
+};
+
+function resolveLanguage(code?: unknown, label?: unknown): { code: string; label: string } {
+  const rawCode = String(code || "").trim();
+  if (rawCode && SUPPORTED_VOICE_LANGUAGES[rawCode]) {
+    return { code: rawCode, label: SUPPORTED_VOICE_LANGUAGES[rawCode] };
+  }
+  const rawLabel = String(label || "").trim();
+  return { code: rawCode || "en-IN", label: rawLabel || "English (India)" };
+}
+
 function getAIProviderStatus() {
   const key = (process.env.GEMINI_API_KEY || "").trim();
   const model = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
@@ -1062,7 +1100,9 @@ interface GeminiCallResult {
 async function callGeminiAPI(
   prompt: string,
   contextBlock: string,
-  history: Array<{ sender: string; content: string }>
+  history: Array<{ sender: string; content: string }>,
+  lang?: { code: string; label: string },
+  deptCodesList?: string
 ): Promise<GeminiCallResult> {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) {
@@ -1078,13 +1118,27 @@ async function callGeminiAPI(
     ? ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
     : [configuredModel, "gemini-2.5-flash"];
 
+  const targetLang = lang || { code: "en-IN", label: "English (India)" };
+  const isNonEnglishSelected = !targetLang.code.toLowerCase().startsWith("en");
+  const hasNonAsciiPrompt = /[^\u0000-\u007F]/.test(prompt);
+  const langInstruction = isNonEnglishSelected
+    ? `CRITICAL LANGUAGE REQUIREMENT: The student selected ${targetLang.label} (${targetLang.code}). You MUST write your ENTIRE response naturally and accurately in ${targetLang.label} using its native script (you may keep official portal button names like "Verify Payment Status" or department names clear).`
+    : hasNonAsciiPrompt
+      ? "CRITICAL LANGUAGE REQUIREMENT: Reply fluently in the EXACT same language and native script that the student used in their question."
+      : "Reply clearly in English (or match the student's language if they wrote in another language).";
+
+  const deptInstruction = deptCodesList
+    ? `At the very end of your response on a new line, output ONLY ONE routing tag [[DEPT:CODE]] choosing the single best matching department code from (${deptCodesList}), or [[DEPT:NONE]] if it is only a greeting/thanks.`
+    : "";
+
   const histText = history.slice(-6).map((m) => `${m.sender.toUpperCase()}: ${m.content}`).join("\n");
   const fullPrompt =
     "You are UniCare AI, the official AI Support Assistant for a university student support portal. " +
     "Answer ONLY using the verified university knowledge base excerpts provided below. " +
     "Do NOT invent university policies, fees, dates, or procedures. " +
-    "Reply clearly in the SAME language the student used (for example English, Telugu, Hindi, Tamil, Kannada, Malayalam, Marathi, Bengali, Gujarati, Punjabi, Urdu, Spanish, French, German, Arabic, etc., keeping official university portal terms clear). " +
-    "Be clear, concise, and structured with numbered steps when helpful.\n\n" +
+    `${langInstruction} ` +
+    `${deptInstruction} ` +
+    "Be clear, concise, warm, and structured with numbered steps when helpful.\n\n" +
     `VERIFIED UNIVERSITY KNOWLEDGE BASE:\n${contextBlock}\n\n` +
     `RECENT CONVERSATION:\n${histText}\n\n` +
     `STUDENT QUESTION:\n${prompt}`;
@@ -1141,11 +1195,12 @@ async function callGeminiAPI(
         };
       }
       if (resp.status === 429 || rawStatus === "RESOURCE_EXHAUSTED") {
-        return {
+        lastResult = {
           text: null,
           errorCode: "QUOTA_EXCEEDED",
           errorMessage: "Gemini API quota or rate limit exceeded. Showing Verified Knowledge-Base guidance instead.",
         };
+        continue;
       }
       if (resp.status === 404) {
         // Try next model fallback
@@ -1169,6 +1224,108 @@ async function callGeminiAPI(
     }
   }
   return lastResult;
+}
+
+const MAX_AUDIO_BYTES = 6 * 1024 * 1024; // 6 MB transient voice recording limit
+const ALLOWED_AUDIO_MIME_PREFIXES = ["audio/webm", "audio/mp4", "audio/ogg", "audio/wav", "audio/mpeg", "audio/aac", "audio/x-m4a", "video/webm"];
+
+function normalizeAudioMime(rawMime: string): string {
+  const base = String(rawMime || "audio/webm").split(";")[0].trim().toLowerCase();
+  if (base === "video/webm") return "audio/webm";
+  if (base === "audio/x-m4a") return "audio/mp4";
+  return base || "audio/webm";
+}
+
+async function callGeminiAudioTranscribeAPI(
+  mimeType: string,
+  cleanBase64: string,
+  lang: { code: string; label: string }
+): Promise<{ transcript: string | null; errorCode: GeminiCallResult["errorCode"]; errorMessage: string; modelUsed?: string }> {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    return {
+      transcript: null,
+      errorCode: "MISSING_KEY",
+      errorMessage: "GEMINI_API_KEY is not configured on the server for cloud voice transcription.",
+    };
+  }
+
+  const configuredModel = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
+  const modelsToTry = configuredModel === "gemini-2.5-flash"
+    ? ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    : [configuredModel, "gemini-2.5-flash"];
+
+  const prompt =
+    `You are a high-accuracy multilingual speech-to-text transcriber for UniCare, a university student support portal.\n` +
+    `The speaker selected language: ${lang.label} (BCP-47 code: ${lang.code}).\n` +
+    `INSTRUCTIONS:\n` +
+    `1. Transcribe the spoken audio accurately in ${lang.label} using its proper native script.\n` +
+    `2. Preserve university terms accurately (e.g., fee payment, hall ticket, bonafide certificate, UTR, hostel, Wi-Fi, LMS, attendance, scholarship, portal).\n` +
+    `3. If the speaker speaks in a mixed language (like Telugu+English or Hindi+English), transcribe naturally as spoken.\n` +
+    `4. If the audio is silent, noise-only, or unintelligible with no human speech, return {"transcript": ""}.\n` +
+    `5. Do NOT answer the question. ONLY transcribe what was spoken.\n` +
+    `Return ONLY valid JSON: {"transcript": "..."}`;
+
+  let lastErr: { transcript: null; errorCode: GeminiCallResult["errorCode"]; errorMessage: string } = {
+    transcript: null,
+    errorCode: "SERVICE_UNAVAILABLE",
+    errorMessage: "Voice transcription service is temporarily unavailable.",
+  };
+
+  for (const model of modelsToTry) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: prompt },
+                { inlineData: { mimeType, data: cleanBase64 } },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0.0, maxOutputTokens: 1024, responseMimeType: "application/json" },
+        }),
+      });
+      clearTimeout(timer);
+
+      if (resp.ok) {
+        const json = await resp.json();
+        const rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+        const cleaned = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+        try {
+          const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+          return { transcript: String(parsed.transcript || "").trim(), errorCode: "NONE", errorMessage: "", modelUsed: model };
+        } catch {
+          return { transcript: cleaned, errorCode: "NONE", errorMessage: "", modelUsed: model };
+        }
+      }
+
+      const errPayload = await resp.json().catch(() => ({}));
+      const rawErr = String(errPayload?.error?.message || "").toLowerCase();
+      const rawStatus = String(errPayload?.error?.status || "").toUpperCase();
+      if (resp.status === 401 || resp.status === 403 || (resp.status === 400 && (rawErr.includes("api key") || rawErr.includes("expired")))) {
+        return { transcript: null, errorCode: "INVALID_OR_EXPIRED_KEY", errorMessage: "Gemini API key is invalid or expired." };
+      }
+      if (resp.status === 429 || rawStatus === "RESOURCE_EXHAUSTED") {
+        lastErr = { transcript: null, errorCode: "QUOTA_EXCEEDED", errorMessage: "Gemini transcription quota exceeded. Please retry shortly." };
+        continue;
+      }
+      if (resp.status === 404) continue;
+      lastErr = { transcript: null, errorCode: "SERVICE_UNAVAILABLE", errorMessage: `Transcription service returned HTTP ${resp.status}.` };
+    } catch (err) {
+      clearTimeout(timer);
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      lastErr = { transcript: null, errorCode: "SERVICE_UNAVAILABLE", errorMessage: isAbort ? "Voice transcription timed out." : "Could not connect to voice transcription service." };
+    }
+  }
+  return lastErr;
 }
 
 const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024; // 4 MB
@@ -1410,10 +1567,33 @@ function formatDetectiveMarkdown(report: VisualDetectiveReport): string {
   );
 }
 
-async function generateAIReply(store: UniCareStore, userMessage: string, history: Array<{ sender: string; content: string }>) {
+const MULTILINGUAL_INTENT_HINTS: Array<[RegExp, string]> = [
+  [/ఫీజు|పేమెంట్|పెండింగ్|फीस|भुगतान|पेंडिंग|कट्टण|கட்டண|நிலுவை|ಶುಲ್ಕ|ಪಾವತಿ|ഫീസ്|പേയ്മെന്റ്|शुल्क|प्रलंबित|ফি|পেমেন্ট|ফীছ|પૈસા|ફી|ચૂકવણી|ਫੀਸ|ਭੁਗਤਾਨ|فیس|ادائیگی|ଫି|ପେମେଣ୍ଟ|पैसे|studiengebühren|zahlung|ausstehend|الرسوم|دفع|学费|支付|授業料|支払い|등록금|결제|mensalidade|pagamento|оплата|обучения|tasse|pagamento|pembayaran|biaya|harç|ödemem|tarifa|pago|frais|paiement/i, "fee payment pending tuition receipt finance"],
+  [/హాల్\s*టికెట్|పరీక్ష|ఫలితాలు|हॉल\s*टिकट|परीक्षा|परिणाम|ஹால்\s*டிக்கெட்|தேர்வு|ಹಾಲ್\s*ಟಿಕೆಟ್|ಪರೀಕ್ಷೆ|ഹാൾ\s*ടിക്കറ്റ്|പരീക്ഷ|boleto\s*de\s*examen|examen|prüfung|امتحان|考试|試験|시험|экзамен|esame|ujian|sınav/i, "hall ticket exam results admit card examination"],
+  [/లాగిన్|పాస్‌వర్డ్|వైఫై|लॉगिन|पासवर्ड|वाईफाई|உள்நுழை|கடவுச்சொல்|ಲಾಗಿನ್|ಪಾಸ್ವರ್ಡ್|ലോഗിൻ|പാസ്‌വേഡ്|contraseña|mot\s*de\s*passe|passwort|كلمة\s*المرور|密码|パスワード|비밀번호|пароль|kata\s*sandi|şifre/i, "login password student account portal wifi"],
+  [/బోనఫైడ్|సర్టిఫికేట్|बोनफाइड|प्रमाणपत्र|சான்றிதழ்|ಪ್ರಮಾಣಪತ್ರ|സർട്ടിഫിക്കറ്റ്|certificat|certificado|bescheinigung|شهادة|证明|証明書|증명서|справка|sertifikat|belge/i, "bonafide certificate registrar administrative"],
+  [/హాస్టల్|గది|हॉस्टल|कमरा|விடுதி|ಹಾಸ್ಟೆಲ್|ഹോസ്റ്റൽ|albergue|résidence|wohnheim|سكن|宿舍|寮|기숙사|общежитие|asrama|yurt/i, "hostel room accommodation maintenance"],
+];
+
+function expandMultilingualQuery(text: string): string {
+  const hints: string[] = [];
+  for (const [rx, kw] of MULTILINGUAL_INTENT_HINTS) {
+    if (rx.test(text)) hints.push(kw);
+  }
+  return hints.length ? `${text} ${hints.join(" ")}` : text;
+}
+
+async function generateAIReply(
+  store: UniCareStore,
+  userMessage: string,
+  history: Array<{ sender: string; content: string }>,
+  langInput?: { code?: string; label?: string }
+) {
   const msg = (userMessage || "").trim();
+  const lang = resolveLanguage(langInput?.code, langInput?.label);
+  const isNonEnglish = !lang.code.toLowerCase().startsWith("en") || /[^\u0000-\u007F]/.test(msg);
   const cleanLower = msg.toLowerCase().replace(/[!.? ]+$/g, "").trim();
-  if (["hi", "hello", "hey", "good morning", "good afternoon", "good evening"].includes(cleanLower)) {
+  if (!isNonEnglish && ["hi", "hello", "hey", "good morning", "good afternoon", "good evening"].includes(cleanLower)) {
     return {
       content: "Hello! I'm your UniCare AI Support Assistant. I can help you with verified university guidance on:\n\n1. Tuition fee payments, receipts & scholarships\n2. Student portal login, Wi-Fi & IT issues\n3. Hall tickets, semester results & attendance\n4. Bonafide certificates, ID cards & hostel accommodation\n\nWhat can I help you resolve today?",
       sources: [],
@@ -1424,7 +1604,7 @@ async function generateAIReply(store: UniCareStore, userMessage: string, history
       provider_mode: getAIProviderStatus().mode,
     };
   }
-  if (["thanks", "thank you", "thx", "resolved", "that helped"].includes(cleanLower)) {
+  if (!isNonEnglish && ["thanks", "thank you", "thx", "resolved", "that helped"].includes(cleanLower)) {
     return {
       content: "You're very welcome! I'm glad I could help. Feel free to ask anytime if another campus question comes up.",
       sources: [],
@@ -1439,36 +1619,76 @@ async function generateAIReply(store: UniCareStore, userMessage: string, history
   const recentUser = history.slice(-6).filter((m) => m.sender === "user").map((m) => m.content);
   const recentDetective = [...history].reverse().find((m) => m.sender === "assistant" && m.content.includes("**Problem Detected:**"));
   const isFollowUp = msg.split(/\s+/).length <= 10 && (recentUser.length > 0 || Boolean(recentDetective));
-  const contextQuery = isFollowUp
+  const rawContextQuery = isFollowUp
     ? `${recentUser[recentUser.length - 1] || ""} ${recentDetective ? recentDetective.content.slice(0, 260) : ""} ${msg}`.trim()
     : msg;
+  const contextQuery = expandMultilingualQuery(rawContextQuery);
   const articles = searchKnowledgeBase(store, contextQuery, "", null, 3);
-  const routing = routeIssue(store, msg, contextQuery);
+  const routing = routeIssue(store, expandMultilingualQuery(msg), contextQuery);
   const strong = articles.filter((a) => Number(a.relevance_score ?? 0) >= 6.5);
+
+  // For non-English / non-ASCII queries where ASCII token search cannot match, provide the full verified KB catalog to Gemini
+  const allPublishedKB = store.kb_articles.filter((a) => a.is_published === 1).map((a) => enrichArticle(store, a));
+  const kbForPrompt = strong.length
+    ? strong.map((a) => `[${a.title} | Source: ${a.source_ref} | Dept: ${a.department_name} (${a.department_code})]\n${a.content}`).join("\n\n")
+    : isNonEnglish
+      ? allPublishedKB.map((a) => `[${a.title} | Dept: ${a.department_name} (${a.department_code})]\n${a.summary}\n${a.content}`).join("\n\n")
+      : "No exact verified knowledge-base article matched this query.";
 
   const detectiveHint = recentDetective
     ? `\n\n[RECENT AI VISUAL PROBLEM DETECTIVE SCREENSHOT ANALYSIS IN THIS CONVERSATION]\n${recentDetective.content.slice(0, 750)}`
     : "";
-  const contextBlock = (strong.length
-    ? strong.map((a) => `[${a.title} | Source: ${a.source_ref} | Dept: ${a.department_name}]\n${a.content}`).join("\n\n")
-    : "No exact verified knowledge-base article matched this query.") + detectiveHint;
-  const sources = strong.slice(0, 2).map((a) => ({ id: a.id, slug: a.slug, title: a.title, source_ref: a.source_ref, department_name: a.department_name }));
+  const contextBlock = kbForPrompt + detectiveHint;
+  const deptCodesList = store.departments.filter((d) => d.is_active === 1).map((d) => `${d.code}=${d.name}`).join(", ");
 
-  const gemini = await callGeminiAPI(msg, contextBlock, history);
+  const gemini = await callGeminiAPI(msg, contextBlock, history, lang, deptCodesList);
   if (gemini.text) {
+    let finalText = gemini.text;
+    let finalDeptId: number | null = routing.department_id;
+    let finalDeptName = routing.department_name;
+    let finalCategory = routing.category;
+    let canEscalate = true;
+
+    const deptMatch = finalText.match(/\[\[DEPT:([A-Z0-9_]+)\]\]/i);
+    if (deptMatch) {
+      finalText = finalText.replace(/\s*\[\[DEPT:[A-Z0-9_]+\]\]\s*/gi, "").trim();
+      const tagCode = deptMatch[1].toUpperCase();
+      if (tagCode === "NONE") {
+        canEscalate = false;
+        finalDeptId = null;
+        finalDeptName = "";
+      } else {
+        const deptObj = store.departments.find((d) => d.code.toUpperCase() === tagCode && d.is_active === 1);
+        if (deptObj) {
+          finalDeptId = deptObj.id;
+          finalDeptName = deptObj.name;
+          const deptArt = allPublishedKB.find((a) => a.department_id === deptObj.id);
+          if (deptArt) finalCategory = deptArt.category;
+        }
+      }
+    }
+
+    const matchedSources = strong.length
+      ? strong.slice(0, 2)
+      : finalDeptId
+        ? allPublishedKB.filter((a) => a.department_id === finalDeptId).slice(0, 2)
+        : [];
+    const sources = matchedSources.map((a) => ({ id: a.id, slug: a.slug, title: a.title, source_ref: a.source_ref, department_name: a.department_name }));
+
     return {
-      content: gemini.text,
+      content: finalText,
       sources,
-      suggested_department_id: routing.department_id,
-      suggested_department_name: routing.department_name,
-      suggested_category: routing.category,
-      can_escalate: true,
+      suggested_department_id: finalDeptId,
+      suggested_department_name: finalDeptName,
+      suggested_category: finalCategory,
+      can_escalate: canEscalate,
       provider_mode: "gemini_api_grounded",
       ai_notice: "",
       ai_error_code: "NONE",
     };
   }
 
+  const sources = strong.slice(0, 2).map((a) => ({ id: a.id, slug: a.slug, title: a.title, source_ref: a.source_ref, department_name: a.department_name }));
   const aiNotice = gemini.errorCode !== "NONE" ? gemini.errorMessage : "";
 
   if (strong.length > 0) {
@@ -2311,6 +2531,70 @@ export async function handleApiRequest(
       };
     }
 
+    // VOICE TRANSCRIPTION (ALL 26 LANGUAGES — TRANSIENT IN-MEMORY ONLY, NEVER STORED)
+    if (method === "POST" && apiPath === "/api/ai/transcribe-voice") {
+      requireAuth();
+      const lang = resolveLanguage(body.language_code || body.language, body.language_label);
+      if (!SUPPORTED_VOICE_LANGUAGES[lang.code]) {
+        throw new APIError(400, "Unsupported voice language code.", "UNSUPPORTED_LANGUAGE");
+      }
+      const browserHint = String(body.browser_hint || "").trim();
+      let rawAudio = String(body.audio_base64 || "").trim();
+      let mimeType = normalizeAudioMime(String(body.mime_type || "audio/webm"));
+      if (rawAudio.startsWith("data:") && rawAudio.includes(",")) {
+        const hdr = rawAudio.slice(5, rawAudio.indexOf(";")).trim();
+        if (hdr) mimeType = normalizeAudioMime(hdr);
+        rawAudio = rawAudio.slice(rawAudio.indexOf(",") + 1);
+      }
+      if (!rawAudio) {
+        if (browserHint) {
+          return { status: 200, json: { transcript: browserHint, language_code: lang.code, language_label: lang.label, engine: "browser_speech" } };
+        }
+        throw new APIError(400, "No audio data received.", "EMPTY_AUDIO");
+      }
+      if (!ALLOWED_AUDIO_MIME_PREFIXES.some((p) => mimeType.startsWith(p))) {
+        throw new APIError(400, "Unsupported audio format.", "UNSUPPORTED_AUDIO");
+      }
+      const buf = Buffer.from(rawAudio, "base64");
+      if (buf.length < 100) {
+        if (browserHint) {
+          return { status: 200, json: { transcript: browserHint, language_code: lang.code, language_label: lang.label, engine: "browser_speech" } };
+        }
+        throw new APIError(400, "Recording was too short. Please speak clearly and try again.", "AUDIO_TOO_SHORT");
+      }
+      if (buf.length > MAX_AUDIO_BYTES) {
+        throw new APIError(400, "Voice recording exceeded the 6 MB limit. Please record a shorter question.", "AUDIO_TOO_LARGE");
+      }
+
+      const res = await callGeminiAudioTranscribeAPI(mimeType, buf.toString("base64"), lang);
+      if (res.transcript !== null) {
+        const finalTranscript = res.transcript || browserHint;
+        return {
+          status: 200,
+          json: {
+            transcript: finalTranscript,
+            language_code: lang.code,
+            language_label: lang.label,
+            engine: res.transcript ? "gemini_audio" : "browser_speech",
+            model: res.modelUsed || "",
+          },
+        };
+      }
+      if (browserHint) {
+        return {
+          status: 200,
+          json: {
+            transcript: browserHint,
+            language_code: lang.code,
+            language_label: lang.label,
+            engine: "browser_speech",
+            notice: res.errorMessage,
+          },
+        };
+      }
+      throw new APIError(503, res.errorMessage || "Unable to transcribe audio right now.", res.errorCode || "TRANSCRIBE_UNAVAILABLE");
+    }
+
     // AI SUPPORT ASSISTANT
     if (method === "GET" && apiPath === "/api/ai/conversations") {
       const u = requireAuth();
@@ -2361,7 +2645,7 @@ export async function handleApiRequest(
       const history = store.ai_messages.filter((msg) => msg.conversation_id === conv!.id);
       const userMsg: AIMessage = { id: allocId(store, "ai_messages"), conversation_id: conv.id, sender: "user", content: message, sources: [], suggested_department_id: null, suggested_category: "", can_escalate: 0, feedback: null, created_at: now };
       store.ai_messages.push(userMsg);
-      const reply = await generateAIReply(store, message, history);
+      const reply = await generateAIReply(store, message, history, { code: String(body.language || ""), label: String(body.language_label || "") });
       const aNow = utcNowIso();
       const aiMsg: AIMessage = {
         id: allocId(store, "ai_messages"), conversation_id: conv.id, sender: "assistant", content: reply.content,
@@ -2397,7 +2681,7 @@ export async function handleApiRequest(
       if (!lastUser) throw new APIError(400, "No message to retry.");
       store.ai_messages = store.ai_messages.filter((msg) => !(msg.conversation_id === cid && msg.sender === "assistant" && msg.id > lastUser.id));
       const history = store.ai_messages.filter((msg) => msg.conversation_id === cid && msg.id < lastUser.id);
-      const reply = await generateAIReply(store, lastUser.content, history);
+      const reply = await generateAIReply(store, lastUser.content, history, { code: String(body.language || ""), label: String(body.language_label || "") });
       const aiMsg: AIMessage = {
         id: allocId(store, "ai_messages"), conversation_id: cid, sender: "assistant", content: reply.content,
         sources: reply.sources, suggested_department_id: reply.suggested_department_id, suggested_category: reply.suggested_category,

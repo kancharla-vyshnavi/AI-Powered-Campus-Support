@@ -395,6 +395,34 @@ class UniCareEndToEndTests(unittest.TestCase):
         self.assertNotIn(b64_png, raw_hist)
         self.assertIn("fee_pending.png", raw_hist)
 
+    def test_07_multilingual_voice_all_26_languages(self):
+        student = SessionClient()
+        student.req("POST", "/api/auth/login", {"email": "student@unicare.edu", "password": "Demo@123"})
+
+        all_26 = [
+            "en-IN", "en-US", "te-IN", "hi-IN", "ta-IN", "kn-IN", "ml-IN", "mr-IN",
+            "bn-IN", "gu-IN", "pa-IN", "ur-IN", "or-IN", "as-IN", "es-ES", "fr-FR",
+            "de-DE", "ar-SA", "zh-CN", "ja-JP", "ko-KR", "pt-BR", "ru-RU", "it-IT",
+            "id-ID", "tr-TR",
+        ]
+        self.assertEqual(len(all_26), 26)
+        for code in all_26:
+            st, tr = student.req("POST", "/api/ai/transcribe-voice", {
+                "language_code": code,
+                "browser_hint": "My fee payment is pending",
+            })
+            self.assertEqual(st, 200, f"Voice transcribe failed for {code}")
+            self.assertEqual(tr["language_code"], code)
+            self.assertEqual(tr["transcript"], "My fee payment is pending")
+
+        # Unsupported language rejected
+        st, err = student.req("POST", "/api/ai/transcribe-voice", {
+            "language_code": "xx-ZZ",
+            "browser_hint": "test",
+        })
+        self.assertEqual(st, 400)
+        self.assertEqual(err["code"], "UNSUPPORTED_LANGUAGE")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

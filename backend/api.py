@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs
 
 from .ai_engine import (
+    SUPPORTED_VOICE_LANGUAGES,
     analyze_screenshot_with_gemini,
     diagnose_guided_issue,
     generate_ai_reply,
@@ -20,6 +21,7 @@ from .ai_engine import (
     get_guided_catalog,
     search_knowledge_base,
     smart_search,
+    transcribe_voice_with_gemini,
 )
 from .config import (
     MAX_UPLOAD_BYTES,
@@ -830,6 +832,38 @@ def dispatch_api(
                     },
                 })
 
+            if method == "POST" and path == "/api/ai/transcribe-voice":
+                _require_auth(user)
+                lang_code = str(data.get("language_code") or data.get("language") or "en-IN").strip()
+                if lang_code not in SUPPORTED_VOICE_LANGUAGES:
+                    raise APIError(400, "Unsupported voice language code.", "UNSUPPORTED_LANGUAGE")
+                lang_label = SUPPORTED_VOICE_LANGUAGES[lang_code]
+                browser_hint = str(data.get("browser_hint") or "").strip()
+                raw_audio = str(data.get("audio_base64") or "").strip()
+                mime_type = str(data.get("mime_type") or "audio/webm").split(";")[0].strip().lower()
+                if raw_audio.startswith("data:") and "," in raw_audio:
+                    hdr = raw_audio[5:raw_audio.find(";")].strip().lower()
+                    if hdr:
+                        mime_type = hdr
+                    raw_audio = raw_audio.split(",", 1)[1]
+                if not raw_audio:
+                    if browser_hint:
+                        return _json_resp(200, {"transcript": browser_hint, "language_code": lang_code, "language_label": lang_label, "engine": "browser_speech"})
+                    raise APIError(400, "No audio data received.", "EMPTY_AUDIO")
+                try:
+                    raw_bytes = base64.b64decode(raw_audio, validate=True)
+                except Exception:
+                    raise APIError(400, "Invalid audio payload.", "UNREADABLE_AUDIO")
+                if len(raw_bytes) > 6 * 1024 * 1024:
+                    raise APIError(400, "Voice recording exceeds 6 MB limit.", "AUDIO_TOO_LARGE")
+                res = transcribe_voice_with_gemini(mime_type, base64.b64encode(raw_bytes).decode("ascii"), lang_code, lang_label)
+                if res.get("transcript") is not None:
+                    final_t = res["transcript"] or browser_hint
+                    return _json_resp(200, {"transcript": final_t, "language_code": lang_code, "language_label": lang_label, "engine": "gemini_audio" if res["transcript"] else "browser_speech"})
+                if browser_hint:
+                    return _json_resp(200, {"transcript": browser_hint, "language_code": lang_code, "language_label": lang_label, "engine": "browser_speech"})
+                raise APIError(503, res.get("error_message") or "Transcription unavailable.", res.get("error_code") or "TRANSCRIBE_UNAVAILABLE")
+
             # ==================== AI SUPPORT ASSISTANT ====================
             if method == "GET" and path == "/api/ai/conversations":
                 u = _require_auth(user)
@@ -912,7 +946,9 @@ def dispatch_api(
                     "INSERT INTO ai_messages (conversation_id, sender, content, created_at) VALUES (?, 'user', ?, ?)",
                     (conv_id, message, now),
                 )
-                reply = generate_ai_reply(conn, message, history)
+                lang_code = str(data.get("language") or "en-IN").strip()
+                lang_label = SUPPORTED_VOICE_LANGUAGES.get(lang_code, str(data.get("language_label") or "English (India)"))
+                reply = generate_ai_reply(conn, message, history, language_code=lang_code, language_label=lang_label)
                 a_now = utc_now_iso()
                 a_cur = conn.execute(
                     """

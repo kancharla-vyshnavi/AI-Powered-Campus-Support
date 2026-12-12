@@ -207,7 +207,87 @@ def get_ai_provider_status() -> Dict[str, Any]:
     }
 
 
-def _call_external_llm(prompt: str, context_block: str, history: List[Dict[str, str]]) -> Optional[str]:
+SUPPORTED_VOICE_LANGUAGES: Dict[str, str] = {
+    "en-IN": "English (India)",
+    "en-US": "English (US)",
+    "te-IN": "Telugu (తెలుగు)",
+    "hi-IN": "Hindi (हिन्दी)",
+    "ta-IN": "Tamil (தமிழ்)",
+    "kn-IN": "Kannada (ಕನ್ನಡ)",
+    "ml-IN": "Malayalam (മലയാളം)",
+    "mr-IN": "Marathi (मराठी)",
+    "bn-IN": "Bengali (বাংলা)",
+    "gu-IN": "Gujarati (ગુજરાતી)",
+    "pa-IN": "Punjabi (ਪੰਜਾਬੀ)",
+    "ur-IN": "Urdu (اردو)",
+    "or-IN": "Odia (ଓଡ଼ିଆ)",
+    "as-IN": "Assamese (অসমীয়া)",
+    "es-ES": "Spanish (Español)",
+    "fr-FR": "French (Français)",
+    "de-DE": "German (Deutsch)",
+    "ar-SA": "Arabic (العربية)",
+    "zh-CN": "Chinese (中文)",
+    "ja-JP": "Japanese (日本語)",
+    "ko-KR": "Korean (한국어)",
+    "pt-BR": "Portuguese (Português)",
+    "ru-RU": "Russian (Русский)",
+    "it-IT": "Italian (Italiano)",
+    "id-ID": "Indonesian (Bahasa Indonesia)",
+    "tr-TR": "Turkish (Türkçe)",
+}
+
+
+def transcribe_voice_with_gemini(
+    mime_type: str,
+    clean_base64: str,
+    language_code: str = "en-IN",
+    language_label: str = "English (India)",
+) -> Dict[str, Any]:
+    """Transcribe transient voice audio in any of the 26 supported languages via Gemini Audio."""
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not gemini_key:
+        return {"transcript": None, "error_code": "MISSING_KEY", "error_message": "GEMINI_API_KEY is not configured."}
+    primary_model = (os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"] if primary_model == "gemini-2.5-flash" else [primary_model, "gemini-2.5-flash"]
+    prompt = (
+        f"Transcribe this student voice recording accurately in {language_label} ({language_code}) using its native script. "
+        'If silent, return {"transcript": ""}. Do NOT answer the question. Return ONLY valid JSON: {"transcript": "..."}.'
+    )
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}, {"inlineData": {"mimeType": mime_type, "data": clean_base64}}]}],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 1024, "responseMimeType": "application/json"},
+    }).encode("utf-8")
+    for model in models:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE)
+                try:
+                    parsed = json.loads(cleaned)
+                    return {"transcript": str(parsed.get("transcript") or "").strip(), "error_code": "NONE", "error_message": "", "model": model}
+                except Exception:
+                    return {"transcript": cleaned, "error_code": "NONE", "error_message": "", "model": model}
+        except urllib.error.HTTPError as he:
+            if he.code in (400, 401, 403):
+                return {"transcript": None, "error_code": "INVALID_OR_EXPIRED_KEY", "error_message": "Gemini API key is invalid or expired."}
+            if he.code == 429:
+                return {"transcript": None, "error_code": "QUOTA_EXCEEDED", "error_message": "Gemini quota exceeded."}
+            continue
+        except Exception:
+            continue
+    return {"transcript": None, "error_code": "SERVICE_UNAVAILABLE", "error_message": "Voice transcription service unavailable."}
+
+
+def _call_external_llm(
+    prompt: str,
+    context_block: str,
+    history: List[Dict[str, str]],
+    language_code: str = "en-IN",
+    language_label: str = "English (India)",
+) -> Optional[str]:
     """Call Google Gemini API exclusively when GEMINI_API_KEY is configured; returns None on error/quota."""
     gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not gemini_key:
@@ -215,11 +295,17 @@ def _call_external_llm(prompt: str, context_block: str, history: List[Dict[str, 
     primary_model = (os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
     models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"] if primary_model == "gemini-2.5-flash" else [primary_model, "gemini-2.5-flash"]
 
+    is_non_en = not (language_code or "en-IN").lower().startswith("en")
+    lang_rule = (
+        f"CRITICAL: The student selected {language_label} ({language_code}). Reply completely in {language_label} using its native script. "
+        if is_non_en
+        else "Reply clearly in the same language the student used. "
+    )
     system_text = (
         "You are UniCare AI, the official AI Support Assistant for a university student support portal. "
         "Answer ONLY using the verified university knowledge base excerpts provided below. "
         "Do NOT invent university policies, fees, dates, or procedures. "
-        "Reply clearly in the same language the student used (English, Telugu, Hindi, Tamil, Kannada, Malayalam, or any other language). "
+        f"{lang_rule}"
         "Be concise, warm, structured with numbered steps when helpful, and if the verified excerpts do not "
         "fully resolve the student's issue, clearly say so and ask if they would like to create a support request.\n\n"
         f"VERIFIED UNIVERSITY KNOWLEDGE BASE:\n{context_block}"
@@ -228,7 +314,7 @@ def _call_external_llm(prompt: str, context_block: str, history: List[Dict[str, 
     full_prompt = f"{system_text}\n\nRECENT CONVERSATION:\n{hist_text}\n\nSTUDENT QUESTION:\n{prompt}"
     body = json.dumps({
         "contents": [{"parts": [{"text": full_prompt}]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 500},
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1536},
     }).encode("utf-8")
 
     for model in models:
@@ -253,6 +339,8 @@ def generate_ai_reply(
     conn: sqlite3.Connection,
     user_message: str,
     history: Optional[List[Dict[str, Any]]] = None,
+    language_code: str = "en-IN",
+    language_label: str = "English (India)",
 ) -> Dict[str, Any]:
     """Generate a knowledge-base-grounded AI response with source citations and routing metadata."""
     history = history or []
@@ -320,7 +408,7 @@ def generate_ai_reply(
     ]
 
     # Try external LLM if configured
-    llm_reply = _call_external_llm(msg, context_block, history)
+    llm_reply = _call_external_llm(msg, context_block, history, language_code=language_code, language_label=language_label)
     if llm_reply:
         return {
             "content": llm_reply,
