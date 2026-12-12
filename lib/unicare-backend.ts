@@ -1065,8 +1065,18 @@ function resolveLanguage(code?: unknown, label?: unknown): { code: string; label
   return { code: rawCode || "en-IN", label: rawLabel || "English (India)" };
 }
 
+function getGeminiApiKey(): string {
+  return (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GEMINI_API_KEY ||
+    process.env.NEXT_PUBLIC_GEMINI_API_KEY ||
+    ""
+  ).trim();
+}
+
 function getAIProviderStatus() {
-  const key = (process.env.GEMINI_API_KEY || "").trim();
+  const key = getGeminiApiKey();
   const model = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
   if (key) {
     return {
@@ -1104,7 +1114,7 @@ async function callGeminiAPI(
   lang?: { code: string; label: string },
   deptCodesList?: string
 ): Promise<GeminiCallResult> {
-  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const apiKey = getGeminiApiKey();
   if (!apiKey) {
     return {
       text: null,
@@ -1241,7 +1251,7 @@ async function callGeminiAudioTranscribeAPI(
   cleanBase64: string,
   lang: { code: string; label: string }
 ): Promise<{ transcript: string | null; errorCode: GeminiCallResult["errorCode"]; errorMessage: string; modelUsed?: string }> {
-  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const apiKey = getGeminiApiKey();
   if (!apiKey) {
     return {
       transcript: null,
@@ -1435,7 +1445,7 @@ async function callGeminiVisionAPI(
   cleanBase64: string,
   studentNote: string
 ): Promise<GeminiVisionStructuredResult> {
-  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const apiKey = getGeminiApiKey();
   if (!apiKey) {
     return {
       text: null,
@@ -1526,12 +1536,13 @@ async function callGeminiVisionAPI(
         };
       }
       if (resp.status === 429 || rawStatus === "RESOURCE_EXHAUSTED") {
-        return {
+        lastResult = {
           text: null,
           parsed: null,
           errorCode: "QUOTA_EXCEEDED",
           errorMessage: "Gemini Vision API quota or rate limit was exceeded. Please retry shortly or submit a support request with your screenshot attached.",
         };
+        continue;
       }
       if (resp.status === 404) continue;
       lastResult = { text: null, parsed: null, errorCode: "SERVICE_UNAVAILABLE", errorMessage: `Gemini Vision returned HTTP ${resp.status}.` };
