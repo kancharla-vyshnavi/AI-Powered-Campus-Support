@@ -187,7 +187,7 @@ def smart_search(conn: sqlite3.Connection, query: str) -> Dict[str, Any]:
 
 def get_ai_provider_status() -> Dict[str, Any]:
     key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    model = (os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip()
+    model = (os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
     if key:
         return {
             "mode": "gemini_api_grounded",
@@ -212,8 +212,8 @@ def _call_external_llm(prompt: str, context_block: str, history: List[Dict[str, 
     gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not gemini_key:
         return None
-    primary_model = (os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip()
-    models = ["gemini-2.5-flash", "gemini-2.0-flash"] if primary_model == "gemini-2.5-flash" else [primary_model, "gemini-2.5-flash"]
+    primary_model = (os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"] if primary_model == "gemini-2.5-flash" else [primary_model, "gemini-2.5-flash"]
 
     system_text = (
         "You are UniCare AI, the official AI Support Assistant for a university student support portal. "
@@ -442,8 +442,8 @@ def analyze_screenshot_with_gemini(
         error_code = "MISSING_KEY"
         error_msg = "GEMINI_API_KEY is not configured on the server, so live Gemini Vision cannot inspect the screenshot pixels yet."
     else:
-        primary_model = (os.environ.get("GEMINI_MODEL") or "gemini-2.0-flash").strip()
-        models = ["gemini-2.5-flash", "gemini-2.0-flash"] if primary_model == "gemini-2.5-flash" else [primary_model, "gemini-2.5-flash"]
+        primary_model = (os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+        models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"] if primary_model == "gemini-2.5-flash" else [primary_model, "gemini-2.5-flash"]
         prompt = (
             "You are UniCare's AI Visual Problem Detective analyzing a student screenshot. "
             "Explicitly distinguish clearly_visible information, likely_interpretations, and unverifiable_from_screenshot facts. "

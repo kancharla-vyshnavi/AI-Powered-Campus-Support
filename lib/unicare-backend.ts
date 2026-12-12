@@ -1029,7 +1029,7 @@ function searchKnowledgeBase(
 
 function getAIProviderStatus() {
   const key = (process.env.GEMINI_API_KEY || "").trim();
-  const model = (process.env.GEMINI_MODEL || "gemini-2.0-flash").trim();
+  const model = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
   if (key) {
     return {
       mode: "gemini_api_grounded",
@@ -1073,9 +1073,9 @@ async function callGeminiAPI(
     };
   }
 
-  const configuredModel = (process.env.GEMINI_MODEL || "gemini-2.0-flash").trim();
+  const configuredModel = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
   const modelsToTry = configuredModel === "gemini-2.5-flash"
-    ? ["gemini-2.5-flash", "gemini-2.0-flash"]
+    ? ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
     : [configuredModel, "gemini-2.5-flash"];
 
   const histText = history.slice(-6).map((m) => `${m.sender.toUpperCase()}: ${m.content}`).join("\n");
@@ -1097,7 +1097,7 @@ async function callGeminiAPI(
 
   for (const model of modelsToTry) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), 18000);
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       const resp = await fetch(url, {
@@ -1106,7 +1106,7 @@ async function callGeminiAPI(
         signal: controller.signal,
         body: JSON.stringify({
           contents: [{ parts: [{ text: fullPrompt }] }],
-          generationConfig: { temperature: 0.2, maxOutputTokens: 500 },
+          generationConfig: { temperature: 0.2, maxOutputTokens: 1536 },
         }),
       });
       clearTimeout(timer);
@@ -1289,9 +1289,9 @@ async function callGeminiVisionAPI(
   }
 
   const deptList = store.departments.map((d) => `${d.name} (${d.code})`).join(", ");
-  const configuredModel = (process.env.GEMINI_MODEL || "gemini-2.0-flash").trim();
+  const configuredModel = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
   const modelsToTry = configuredModel === "gemini-2.5-flash"
-    ? ["gemini-2.5-flash", "gemini-2.0-flash"]
+    ? ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
     : [configuredModel, "gemini-2.5-flash"];
 
   const visionPrompt =
@@ -1325,7 +1325,7 @@ async function callGeminiVisionAPI(
 
   for (const model of modelsToTry) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 16000);
+    const timer = setTimeout(() => controller.abort(), 22000);
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       const resp = await fetch(url, {
@@ -1341,7 +1341,7 @@ async function callGeminiVisionAPI(
               ],
             },
           ],
-          generationConfig: { temperature: 0.2, maxOutputTokens: 850, responseMimeType: "application/json" },
+          generationConfig: { temperature: 0.2, maxOutputTokens: 2048, responseMimeType: "application/json" },
         }),
       });
       clearTimeout(timer);
