@@ -218,12 +218,18 @@ def _save_attachment(
     }
 
 
+def _is_lead_staff_coordinator(user: Dict[str, Any]) -> bool:
+    return user.get("role") == "staff" and str(user.get("email") or "").lower() == "staff@unicare.edu"
+
+
 def _can_access_ticket(user: Dict[str, Any], ticket: Dict[str, Any]) -> bool:
     if user["role"] == "admin":
         return True
     if user["role"] == "student":
         return int(ticket["student_id"]) == int(user["id"])
     if user["role"] == "staff":
+        if _is_lead_staff_coordinator(user):
+            return True
         return ticket.get("department_id") is not None and int(ticket["department_id"]) == int(user["department_id"] or -1)
     return False
 

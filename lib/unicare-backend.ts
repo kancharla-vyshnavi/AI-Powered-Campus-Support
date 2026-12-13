@@ -387,6 +387,8 @@ const DATA_FILE =
 declare global {
   // eslint-disable-next-line no-var
   var __unicareStore: UniCareStore | undefined;
+  // eslint-disable-next-line no-var
+  var __unicareStoreMtime: number | undefined;
 }
 
 function allocId(store: UniCareStore, key: string): number {
@@ -398,6 +400,7 @@ function allocId(store: UniCareStore, key: string): number {
 function saveStore(store: UniCareStore): void {
   try {
     fs.writeFileSync(DATA_FILE, JSON.stringify(store), "utf8");
+    globalThis.__unicareStoreMtime = fs.statSync(DATA_FILE).mtimeMs;
   } catch {
     // Ignore read-only filesystem edge cases; globalThis retains live state in warm runtime
   }
@@ -724,18 +727,23 @@ function createSeededStore(): UniCareStore {
 }
 
 export function getStore(): UniCareStore {
-  if (globalThis.__unicareStore) return globalThis.__unicareStore;
   try {
     if (fs.existsSync(DATA_FILE)) {
+      const mtime = fs.statSync(DATA_FILE).mtimeMs;
+      if (globalThis.__unicareStore && globalThis.__unicareStoreMtime === mtime) {
+        return globalThis.__unicareStore;
+      }
       const parsed = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) as UniCareStore;
       if (parsed && Array.isArray(parsed.departments) && parsed.departments.length === 12) {
         globalThis.__unicareStore = parsed;
+        globalThis.__unicareStoreMtime = mtime;
         return parsed;
       }
     }
   } catch {
     // Re-seed if corrupt
   }
+  if (globalThis.__unicareStore) return globalThis.__unicareStore;
   const seeded = createSeededStore();
   globalThis.__unicareStore = seeded;
   saveStore(seeded);
@@ -1879,10 +1887,14 @@ function authenticate(store: UniCareStore, headers: Headers): { user: ReturnType
   return { user: sanitizeUser(store, u), tokenHash: th };
 }
 
+function isLeadStaffCoordinator(user: ReturnType<typeof sanitizeUser>): boolean {
+  return user.role === "staff" && String(user.email || "").toLowerCase() === "staff@unicare.edu";
+}
+
 function canAccessTicket(user: ReturnType<typeof sanitizeUser>, ticket: TicketRecord): boolean {
   if (user.role === "admin") return true;
   if (user.role === "student") return ticket.student_id === user.id;
-  if (user.role === "staff") return ticket.department_id === user.department_id;
+  if (user.role === "staff") return isLeadStaffCoordinator(user) || ticket.department_id === user.department_id;
   return false;
 }
 
@@ -2778,9 +2790,11 @@ export async function handleApiRequest(
       let list = [...store.tickets];
       if (u.role === "student") list = list.filter((t) => t.student_id === u.id);
       else if (u.role === "staff") {
-        list = list.filter((t) => t.department_id === u.department_id);
+        if (!isLeadStaffCoordinator(u)) {
+          list = list.filter((t) => t.department_id === u.department_id);
+        }
         const scope = searchParams.get("scope") || "";
-        if (scope === "assigned") list = list.filter((t) => t.assigned_staff_id === u.id);
+        if (scope === "assigned") list = list.filter((t) => t.assigned_staff_id === u.id || (isLeadStaffCoordinator(u) && t.status !== "Resolved" && t.status !== "Closed"));
         else if (scope === "resolved") list = list.filter((t) => t.status === "Resolved" || t.status === "Closed");
         else if (scope === "escalated") list = list.filter((t) => t.escalated === 1 || t.priority === "High" || t.priority === "Urgent");
       } else if (searchParams.get("department_id")) {
@@ -2866,6 +2880,10 @@ export async function handleApiRequest(
       createNotification(store, ownerId, "ticket_created", `Ticket ${code} Created & Routed`, `Your request '${title.slice(0, 60)}' has been routed to ${deptName}.`, "ticket", tid);
       if (staffId) {
         createNotification(store, staffId, "ticket_assigned", `New ${priority} Ticket ${code} Assigned`, `${u.full_name} submitted: ${title.slice(0, 70)}`, "ticket", tid);
+      }
+      const leadStaff = store.users.find((x) => x.role === "staff" && x.email.toLowerCase() === "staff@unicare.edu");
+      if (leadStaff && leadStaff.id !== staffId) {
+        createNotification(store, leadStaff.id, "ticket_assigned", `New ${priority} Ticket ${code} (${deptName})`, `${u.full_name} submitted: ${title.slice(0, 70)}`, "ticket", tid);
       }
       logAudit(store, u.id, u.full_name, u.role, "TICKET_CREATED", "ticket", code, { department: deptName, priority, auto_routed: Boolean(isAuto) }, ip);
       saveStore(store);
@@ -3068,7 +3086,8 @@ export async function handleApiRequest(
     if (method === "GET" && apiPath === "/api/staff/dashboard") {
       const u = requireRole(["staff"]);
       const cutoff = dateCutoff(searchParams.get("days"));
-      const list = store.tickets.filter((t) => t.department_id === u.department_id && (!cutoff || t.created_at >= cutoff));
+      const isLead = isLeadStaffCoordinator(u);
+      const list = store.tickets.filter((t) => (isLead || t.department_id === u.department_id) && (!cutoff || t.created_at >= cutoff));
       return {
         status: 200,
         json: {
@@ -3080,9 +3099,9 @@ export async function handleApiRequest(
             resolved: list.filter((t) => t.status === "Resolved" || t.status === "Closed").length,
             high_priority: list.filter((t) => (t.priority === "High" || t.priority === "Urgent") && t.status !== "Resolved" && t.status !== "Closed").length,
             escalated: list.filter((t) => t.escalated === 1 && t.status !== "Resolved" && t.status !== "Closed").length,
-            assigned_to_me: list.filter((t) => t.assigned_staff_id === u.id).length,
+            assigned_to_me: list.filter((t) => t.assigned_staff_id === u.id || (isLead && t.status !== "Resolved" && t.status !== "Closed")).length,
           },
-          recent_tickets: list.sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 12).map((t) => enrichTicketRow(store, t)),
+          recent_tickets: list.sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id).slice(0, 12).map((t) => enrichTicketRow(store, t)),
         },
       };
     }
